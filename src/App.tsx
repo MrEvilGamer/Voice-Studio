@@ -5,7 +5,7 @@ import { EyeTracker } from "./EyeTracker";
 import { Equalizer } from "./Equalizer";
 import { listen } from "@tauri-apps/api/event";
 import { api, defaultName } from "./api";
-import type { DeviceLists, DeviceSelection, EngineState, Settings, Snapshot } from "./types";
+import type { ApoStatus, DeviceLists, DeviceSelection, EngineState, Settings, Snapshot } from "./types";
 import { DeviceSelect, Meter, Modal, Segmented, Slider, Toggle } from "./components";
 
 const STATE_LABEL: Record<EngineState, string> = {
@@ -45,6 +45,7 @@ export default function App() {
   const [devices, setDevices] = useState<DeviceLists>({ inputs: [], outputs: [] });
   const [settings, setSettings] = useState<Settings | null>(null);
   const [selection, setSelection] = useState<DeviceSelection | null>(null);
+  const [apo, setApo] = useState<ApoStatus | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [page, setPage] = useState("studio");
   const [error, setError] = useState<string | null>(null);
@@ -82,6 +83,7 @@ export default function App() {
         .then((ui) => {
           setSettings(ui.settings);
           setSelection(ui.selection);
+          setApo(ui.apo);
         })
         .catch(() => {});
     };
@@ -94,6 +96,12 @@ export default function App() {
     };
   }, []);
 
+  const refreshVm = () =>
+    api
+      .virtualMicStatus()
+      .then((s) => setVm(s))
+      .catch(() => {});
+
   // Initial load + event subscriptions
   useEffect(() => {
     let disposed = false;
@@ -105,6 +113,7 @@ export default function App() {
       setSettings(ui.settings);
       setSelection(ui.selection);
       setDevices(ui.devices);
+      setApo(ui.apo);
     })().catch((e) => setError(String(e)));
 
     const un1 = listen<Snapshot>("engine-snapshot", (e) => {
@@ -125,11 +134,6 @@ export default function App() {
       });
     });
 
-    const refreshVm = () =>
-      api
-        .virtualMicStatus()
-        .then((s) => setVm(s))
-        .catch(() => {});
     refreshVm();
 
     const un2 = listen<DeviceLists>("devices-changed", (e) => {
@@ -154,9 +158,15 @@ export default function App() {
           setSettings(ui.settings);
           setSelection(ui.selection);
           setDevices(ui.devices);
+          setApo(ui.apo);
         });
         refreshVm();
       }
+    });
+
+    const un4 = listen<ApoStatus>("apo-status", (e) => {
+      setApo(e.payload);
+      refreshVm();
     });
 
     return () => {
@@ -164,6 +174,7 @@ export default function App() {
       un1.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
+      un4.then((f) => f());
     };
   }, []);
 
@@ -223,11 +234,17 @@ export default function App() {
   const inputActive = selection?.input ?? settings.inputDevice ?? null;
   const monitorActive = selection?.monitor ?? settings.monitorDevice ?? null;
 
+  const apoMicLive = Boolean(
+    apo?.installed && apo.configLinked && apo.vstDeployed && settings.apoDirectMic && apo.activeMicHasApo
+  );
+  const apoSpkLive = Boolean(
+    apo?.installed && apo.configLinked && settings.apoSystemSpeakerEq && apo.activeSpeakerHasApo
+  );
+
   const strength = settings.noiseStrength;
   const strengthBand =
     strength === 0 ? "off" : strength <= 35 ? "low" : strength <= 70 ? "med" : "high";
 
-  // Feedback risk: input and monitor share the same physical device
   const feedbackRisk =
     settings.monitorEnabled &&
     inputActive !== null &&
@@ -235,6 +252,21 @@ export default function App() {
     baseDeviceName(inputActive) === baseDeviceName(monitorActive ?? defOut);
 
   const update = (patch: Partial<Settings>) => setSettings((s) => (s ? { ...s, ...patch } : s));
+
+  const applyApoToggles = async (
+    directMic: boolean,
+    systemSpeakerEq: boolean,
+    overridePeace: boolean
+  ) => {
+    update({
+      apoDirectMic: directMic,
+      apoSystemSpeakerEq: systemSpeakerEq,
+      apoOverridePeace: overridePeace,
+    });
+    const nextApo = await api.setApoConfig(directMic, systemSpeakerEq, overridePeace);
+    setApo(nextApo);
+    refreshVm();
+  };
 
   return (
     <div className="desktop" onContextMenu={(e) => e.preventDefault()}>
@@ -318,7 +350,7 @@ export default function App() {
         </nav>
         <div className="rail-local" title="Audio processing runs 100% locally on this computer">
           <span className="dot ok" />
-          <span className="nav-label">Local Pro Audio</span>
+          <span className="nav-label">{apoMicLive ? "Direct APO Live" : "Local Pro Audio"}</span>
         </div>
       </aside>
 
@@ -328,6 +360,7 @@ export default function App() {
             <h1>{page === "studio" ? "Dashboard" : page === "eyes" ? "Eye Tracking" : "Equalizers"}</h1>
           </div>
           <div className="header-right">
+            {apoMicLive && <span className="pill running">EQUALIZER APO LIVE · 0 MS CABLE</span>}
             <span className="local-badge">
               <i /> 48 KHZ · PRO AUDIO
             </span>
@@ -532,7 +565,11 @@ export default function App() {
                     VAD / Gate: <b ref={gateText}>—</b>
                   </span>
                   <span className={snap?.aiActive ? "ok" : "warn"}>
-                    {snap?.aiActive ? "● Hybrid AI + Studio DSP active" : "● Studio DSP fallback"}
+                    {apoMicLive
+                      ? "● Direct Equalizer APO VST live in Windows audiodg"
+                      : snap?.aiActive
+                        ? "● Hybrid AI + Studio DSP active"
+                        : "● Studio DSP fallback"}
                   </span>
                 </div>
               </div>
@@ -617,12 +654,110 @@ export default function App() {
             </section>
 
             <section className="card routing-panel">
-              <p className="eyebrow">CONNECT TO YOUR APPS</p>
+              <p className="eyebrow">LIVE WINDOWS AUDIO ENGINE & APP ROUTING</p>
+
+              {apo?.installed && (
+                <div className="apo-live-box">
+                  <div className="row">
+                    <span className="row-label">
+                      Equalizer APO Live Connection (Peace-style Direct Engine)
+                    </span>
+                    <span className={"dot " + (apoMicLive ? "ok pulse" : "dim")} />
+                    <span className={"status-text " + (apoMicLive ? "ok" : "warn")}>
+                      {apoMicLive ? "DIRECT APO LIVE · 0 MS CABLE" : "AVAILABLE"}
+                    </span>
+                  </div>
+                  <p className="hint">
+                    {apoMicLive
+                      ? "Voice Studio's native 64-bit VST2 engine is running directly inside Windows Equalizer APO on your physical microphone — every slider updates live in nanoseconds with zero virtual cable needed!"
+                      : "Equalizer APO is installed on this PC. Enable Direct Mic Engine below (or attach Equalizer APO to this microphone) for zero-cable live processing."}
+                  </p>
+
+                  <div className="apo-toggles">
+                    <div className="row spaced compact">
+                      <span className="row-label">
+                        Direct Microphone APO Engine
+                        <span className="sub">
+                          {apo.hookedMics.length > 0
+                            ? `Hooked on: ${apo.hookedMics.join(", ")}`
+                            : "No microphone hooked yet — click Configure APO Devices"}
+                        </span>
+                      </span>
+                      <Toggle
+                        on={settings.apoDirectMic}
+                        onChange={(on) =>
+                          applyApoToggles(on, settings.apoSystemSpeakerEq, settings.apoOverridePeace)
+                        }
+                      />
+                    </div>
+
+                    <div className="row spaced compact">
+                      <span className="row-label">
+                        System-Wide Speaker EQ via Equalizer APO
+                        <span className="sub">
+                          {apo.hookedSpeakers.length > 0
+                            ? `Shapes all Windows audio live on: ${apo.hookedSpeakers.join(", ")}`
+                            : "No speaker hooked yet — click Configure APO Devices"}
+                        </span>
+                      </span>
+                      <Toggle
+                        on={settings.apoSystemSpeakerEq}
+                        onChange={(on) =>
+                          applyApoToggles(settings.apoDirectMic, on, settings.apoOverridePeace)
+                        }
+                      />
+                    </div>
+
+                    {apo.peaceDetected && (
+                      <div className="row spaced compact">
+                        <span className="row-label">
+                          Pause Peace Speaker Curve
+                          <span className="sub">
+                            {apo.peaceIsolatedFromMic
+                              ? "Peace is already isolated from your mic; toggle on to replace Peace on speakers too"
+                              : "Isolate or replace Peace's speaker EQ curve"}
+                          </span>
+                        </span>
+                        <Toggle
+                          on={settings.apoOverridePeace}
+                          onChange={(on) =>
+                            applyApoToggles(settings.apoDirectMic, settings.apoSystemSpeakerEq, on)
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="row apo-actions">
+                    <button
+                      className="chip vm-button"
+                      onClick={() => api.openApoDeviceSelector().catch((e) => setError(String(e)))}
+                    >
+                      Configure APO Devices
+                    </button>
+                    <button
+                      className="chip"
+                      onClick={() => setPage("equalizer")}
+                    >
+                      Open Live 10-Band Equalizers →
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="row">
-                <span className="row-label">Virtual Microphone</span>
+                <span className="row-label">
+                  {vm?.backend === "equalizer-apo" ? "App Microphone Selection" : "Virtual Microphone Fallback"}
+                </span>
                 <span className={"dot " + (vmReady ? "ok pulse" : vmInstalling ? "dim pulse" : "dim")} />
                 <span className={"status-text " + (vmReady ? "ok" : "warn")}>
-                  {vmInstalling ? "SETTING UP…" : vmReady ? "READY" : "SETUP REQUIRED"}
+                  {vmInstalling
+                    ? "SETTING UP…"
+                    : vm?.backend === "equalizer-apo"
+                      ? "ZERO-CABLE READY"
+                      : vmReady
+                        ? "READY"
+                        : "SETUP REQUIRED"}
                 </span>
               </div>
               <p className="hint">
@@ -635,7 +770,7 @@ export default function App() {
               )}
               {!vmReady && !vmInstalling && (
                 <button className="chip vm-button" onClick={() => api.virtualMicSetup()}>
-                  Automatic setup
+                  Automatic virtual cable setup
                 </button>
               )}
               <button className="link" onClick={() => setShowSetup((s) => !s)}>
@@ -643,13 +778,16 @@ export default function App() {
               </button>
               {showSetup && (
                 <div className="setup">
-                  <p>Select the recording endpoint shown above in your calling or streaming app.</p>
                   <p>
-                    Pro tip for Discord: turn off Discord&apos;s built-in Krisp / Echo Cancellation / Auto Gain
-                    Control when using Voice Studio so your processed 48 kHz studio vocal tone reaches listeners
-                    untouched.
+                    <b>With Equalizer APO Direct Mode:</b> Simply keep your real microphone selected in Discord,
+                    FiveM, OBS, and games — Windows enhances your real mic directly in-place with zero virtual
+                    cable lag!
                   </p>
-                  <p className="dim">All processing is local. Your real microphone is never modified.</p>
+                  <p>
+                    <b>Discord Pro Tip:</b> Turn off Discord&apos;s built-in Krisp / Echo Cancellation / Auto Gain
+                    Control so your 48 kHz 10K Studio vocal chain reaches listeners untouched.
+                  </p>
+                  <p className="dim">All processing is 100% local.</p>
                 </div>
               )}
             </section>
@@ -662,6 +800,7 @@ export default function App() {
                 <Equalizer
                   key={target}
                   target={target}
+                  apoLive={target === "mic" ? apoMicLive : apoSpkLive}
                   config={target === "mic" ? settings.micEq : settings.speakerEq}
                   onChange={async (config) => {
                     update(target === "mic" ? { micEq: config } : { speakerEq: config });

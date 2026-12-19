@@ -172,6 +172,10 @@ pub struct Controls {
     pub monitor_on: AtomicBool,
     pub monitor_vol_permille: AtomicU32, // 0..1000
     pub auto_gain: AtomicBool,
+    /// True when `voice_studio_vst.dll` is already processing this microphone inside Equalizer APO (`audiodg.exe`).
+    pub apo_bypass_local_dsp: AtomicBool,
+    /// True when Equalizer APO is already applying `speaker_eq` system-wide on the monitoring playback device.
+    pub apo_bypass_local_speaker_eq: AtomicBool,
 }
 
 impl Controls {
@@ -186,6 +190,8 @@ impl Controls {
             monitor_on: AtomicBool::new(false),
             monitor_vol_permille: AtomicU32::new(800),
             auto_gain: AtomicBool::new(true),
+            apo_bypass_local_dsp: AtomicBool::new(false),
+            apo_bypass_local_speaker_eq: AtomicBool::new(false),
         }
     }
 }
@@ -477,13 +483,45 @@ impl Drop for Engine {
 // Stream building (called from reconfigure thread only)
 // ---------------------------------------------------------------------------
 
+/// Normalizes Windows audio endpoint names across USB port re-enumeration
+/// (e.g. `"Speakers (2- EKSA E900 Pro )"` <-> `"Speakers (EKSA E900 Pro )"`).
+fn normalize_win_device_name(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    if let Some(paren) = lower.find('(') {
+        let prefix = &lower[..=paren];
+        let rest = lower[paren + 1..].trim_start();
+        // Strip leading "<digits>- " inside parentheses
+        let stripped = match rest.find('-') {
+            Some(dash) if !rest[..dash].is_empty() && rest[..dash].chars().all(|c| c.is_ascii_digit()) => {
+                rest[dash + 1..].trim_start()
+            }
+            _ => rest,
+        };
+        format!("{prefix}{stripped}")
+    } else {
+        lower
+    }
+}
+
 fn find_input(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, String> {
     match name {
-        Some(n) => host
-            .input_devices()
-            .map_err(|e| format!("cannot enumerate inputs: {e}"))?
-            .find(|d| d.name().ok().as_deref() == Some(n))
-            .ok_or_else(|| format!("Microphone \"{n}\" not found")),
+        Some(n) => {
+            let mut devs: Vec<cpal::Device> = host
+                .input_devices()
+                .map_err(|e| format!("cannot enumerate inputs: {e}"))?
+                .collect();
+            if let Some(pos) = devs.iter().position(|d| d.name().ok().as_deref() == Some(n)) {
+                return Ok(devs.swap_remove(pos));
+            }
+            let target_norm = normalize_win_device_name(n);
+            if let Some(pos) = devs
+                .iter()
+                .position(|d| d.name().ok().map(|dn| normalize_win_device_name(&dn)) == Some(target_norm.clone()))
+            {
+                return Ok(devs.swap_remove(pos));
+            }
+            Err(format!("Microphone \"{n}\" not found"))
+        }
         None => host
             .default_input_device()
             .ok_or_else(|| "No microphone found".to_string()),
@@ -492,11 +530,23 @@ fn find_input(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, Str
 
 fn find_output(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, String> {
     match name {
-        Some(n) => host
-            .output_devices()
-            .map_err(|e| format!("cannot enumerate outputs: {e}"))?
-            .find(|d| d.name().ok().as_deref() == Some(n))
-            .ok_or_else(|| format!("Output device \"{n}\" not found")),
+        Some(n) => {
+            let mut devs: Vec<cpal::Device> = host
+                .output_devices()
+                .map_err(|e| format!("cannot enumerate outputs: {e}"))?
+                .collect();
+            if let Some(pos) = devs.iter().position(|d| d.name().ok().as_deref() == Some(n)) {
+                return Ok(devs.swap_remove(pos));
+            }
+            let target_norm = normalize_win_device_name(n);
+            if let Some(pos) = devs
+                .iter()
+                .position(|d| d.name().ok().map(|dn| normalize_win_device_name(&dn)) == Some(target_norm.clone()))
+            {
+                return Ok(devs.swap_remove(pos));
+            }
+            Err(format!("Output device \"{n}\" not found"))
+        }
         None => host
             .default_output_device()
             .ok_or_else(|| "No output device found".to_string()),
@@ -849,8 +899,10 @@ fn apply_selection(shared: &Shared, rig: &mut Rig, sel: &DeviceSelection) {
         }
     }
 
-    // ---- monitor sink ----
-    match open_sink(&host, sel.monitor.as_deref(), sel.buffer_frames) {
+    // ---- monitor sink (falls back to Windows default output if saved device was unplugged) ----
+    let mon_res = open_sink(&host, sel.monitor.as_deref(), sel.buffer_frames)
+        .or_else(|_| open_sink(&host, None, sel.buffer_frames));
+    match mon_res {
         Ok((stream, core, name, rate)) => {
             log::info!("monitor sink: \"{name}\" rate={rate} prefill={}", core.target_occ);
             *shared.monitor.inner.lock().unwrap() = Some(core);
@@ -943,7 +995,8 @@ fn watcher_loop(
         let in_names: Vec<String> = lists.inputs.iter().map(|d| d.name.clone()).collect();
         let out_names: Vec<String> = lists.outputs.iter().map(|d| d.name.clone()).collect();
 
-        if first || in_names != prev_inputs || out_names != prev_outputs {
+        let list_changed = !first && (in_names != prev_inputs || out_names != prev_outputs);
+        if first || list_changed {
             let _ = dev_tx.send(DevEvent::ListChanged);
             prev_inputs = in_names.clone();
             prev_outputs = out_names.clone();
@@ -952,18 +1005,12 @@ fn watcher_loop(
 
         let err = shared.err_input.swap(false, Ordering::Relaxed);
         let state = shared.state.load(Ordering::SeqCst);
-        let sel_now = sel.lock().unwrap().clone();
-        let input_gone = match &sel_now.input {
-            Some(name) => !in_names.contains(name),
-            None => false,
-        };
-        let monitor_gone = match &sel_now.monitor {
-            Some(name) => !out_names.contains(name),
-            None => false,
-        };
-        if err || state == EngineState::Error as u8 || input_gone || monitor_gone {
+        // Only trigger an automatic stream rebuild on an active stream error, or when
+        // hardware devices actually changed (never in an infinite 2-second loop!).
+        if err || (list_changed && state == EngineState::Error as u8) || list_changed {
+            let sel_now = sel.lock().unwrap().clone();
             log::info!(
-                "watcher: re-apply (err={err} state={state} input_gone={input_gone} monitor_gone={monitor_gone})"
+                "watcher: re-apply (err={err} state={state} list_changed={list_changed})"
             );
             let _ = cmd_tx.send(Cmd::Apply(sel_now));
         }
@@ -1122,100 +1169,109 @@ fn process_loop(
             clip_until = Instant::now() + Duration::from_secs(2);
         }
 
-        let blend = controls.blend_permille.load(Ordering::Relaxed) as f32 / 1000.0;
-        let smart_gate = controls.smart_gate.load(Ordering::Relaxed);
-        let warmth_norm = controls.warmth_permille.load(Ordering::Relaxed) as f32 / 1000.0;
-        let air_norm = controls.air_permille.load(Ordering::Relaxed) as f32 / 1000.0;
-        chain.set_user_tone(warmth_norm, air_norm);
+        let apo_handled = controls.apo_bypass_local_dsp.load(Ordering::Relaxed);
+        let (_mic_cfg, spk_cfg) = if apo_handled {
+            // Equalizer APO (`voice_studio_vst.dll` inside `audiodg.exe`) has already
+            // processed this capture stream in-place! Pass straight through to monitoring
+            // so we never double-denoise or double-compress the voice.
+            equalizers.lock().unwrap().clone()
+        } else {
+            let blend = controls.blend_permille.load(Ordering::Relaxed) as f32 / 1000.0;
+            let smart_gate = controls.smart_gate.load(Ordering::Relaxed);
+            let warmth_norm = controls.warmth_permille.load(Ordering::Relaxed) as f32 / 1000.0;
+            let air_norm = controls.air_permille.load(Ordering::Relaxed) as f32 / 1000.0;
+            chain.set_user_tone(warmth_norm, air_norm);
 
-        // 1. Hybrid AI Voice Isolation (phase-coherent 480-sample delay aligned)
-        let ai_active = !ai_fallback && isolator.is_some();
-        if ai_active {
-            aligned_raw.copy_from_slice(&raw_delay);
-            raw_delay.copy_from_slice(&frame);
+            // 1. Hybrid AI Voice Isolation (phase-coherent 480-sample delay aligned)
+            let ai_active = !ai_fallback && isolator.is_some();
+            if ai_active {
+                aligned_raw.copy_from_slice(&raw_delay);
+                raw_delay.copy_from_slice(&frame);
 
-            let iso = isolator.as_mut().unwrap();
-            match catch_unwind(AssertUnwindSafe(|| {
-                iso.process(&mut frame, blend, smart_gate)
-            })) {
-                Ok(metrics) => {
-                    vad = metrics.vad;
-                    gate_open = metrics.gate_gain > 0.55;
-                    if in_rms_db > -78.0 {
-                        let coef = if metrics.noise_removed_db > noise_db {
-                            0.12
+                let iso = isolator.as_mut().unwrap();
+                match catch_unwind(AssertUnwindSafe(|| {
+                    iso.process(&mut frame, blend, smart_gate)
+                })) {
+                    Ok(metrics) => {
+                        vad = metrics.vad;
+                        gate_open = metrics.gate_gain > 0.55;
+                        if in_rms_db > -78.0 {
+                            let coef = if metrics.noise_removed_db > noise_db {
+                                0.12
+                            } else {
+                                0.025
+                            };
+                            noise_db += coef * (metrics.noise_removed_db - noise_db);
                         } else {
-                            0.025
-                        };
-                        noise_db += coef * (metrics.noise_removed_db - noise_db);
-                    } else {
-                        noise_db *= 0.98;
+                            noise_db *= 0.98;
+                        }
+                    }
+                    Err(_) => {
+                        ai_fallback = true;
+                        log::error!("VoiceIsolator panicked — falling back to DSP-only");
+                        shared.set_msg(Some(
+                            "AI noise removal failed — running Studio DSP only".into(),
+                        ));
                     }
                 }
-                Err(_) => {
-                    ai_fallback = true;
-                    log::error!("VoiceIsolator panicked — falling back to DSP-only");
-                    shared.set_msg(Some(
-                        "AI noise removal failed — running Studio DSP only".into(),
-                    ));
-                }
-            }
-        } else {
-            aligned_raw.copy_from_slice(&frame);
-            vad = 1.0;
-            gate_open = true;
-            noise_db = 0.0;
-        }
-
-        // 2. Speech-gated Broadcast AGC (levels clean voice; never boosts background room noise!)
-        agc.enabled = controls.auto_gain.load(Ordering::Relaxed);
-        agc.process_with_vad(&mut frame, vad);
-        ai_out.copy_from_slice(&frame);
-
-        // 3. Flagship 7-Stage "$10K Studio" Vocal DSP Chain
-        dsp_out.copy_from_slice(&ai_out);
-        if !dsp_fallback {
-            let res = catch_unwind(AssertUnwindSafe(|| chain.process(&mut dsp_out)));
-            if res.is_err() {
-                dsp_fallback = true;
-                log::error!("studio DSP panicked — falling back to passthrough");
-                shared.set_msg(Some("Studio DSP failed — running passthrough".into()));
-                dsp_out.copy_from_slice(&ai_out);
             } else {
-                gr_db = gr_db * 0.8 + chain.gain_reduction_db() * 0.2;
+                aligned_raw.copy_from_slice(&frame);
+                vad = 1.0;
+                gate_open = true;
+                noise_db = 0.0;
             }
-        } else {
-            gr_db = 0.0;
-        }
 
-        // 4. Phase-coherent crossfades (click-free RAW/ENHANCED + Studio toggling)
-        let gm_t = if controls.mode_enhanced.load(Ordering::Relaxed) {
-            1.0
-        } else {
-            0.0
-        };
-        let gs_t = if controls.studio_on.load(Ordering::Relaxed) {
-            1.0
-        } else {
-            0.0
-        };
-        let d_mode = (gm_t - g_mode) / n as f32;
-        let d_studio = (gs_t - g_studio) / n as f32;
-        let mut gm = g_mode;
-        let mut gs = g_studio;
-        for i in 0..n {
-            let enhanced = ai_out[i] + (dsp_out[i] - ai_out[i]) * gs;
-            let y = aligned_raw[i] + (enhanced - aligned_raw[i]) * gm;
-            frame[i] = y;
-            gm += d_mode;
-            gs += d_studio;
-        }
-        g_mode = gm_t;
-        g_studio = gs_t;
+            // 2. Speech-gated Broadcast AGC (levels clean voice; never boosts background room noise!)
+            agc.enabled = controls.auto_gain.load(Ordering::Relaxed);
+            agc.process_with_vad(&mut frame, vad);
+            ai_out.copy_from_slice(&frame);
 
-        // 5. Independent 10-band Graphic Equalizers (fast-bypass optimized)
-        let (mic_cfg, spk_cfg) = equalizers.lock().unwrap().clone();
-        mic_eq.process(&mut frame, &mic_cfg);
+            // 3. Flagship 7-Stage "$10K Studio" Vocal DSP Chain
+            dsp_out.copy_from_slice(&ai_out);
+            if !dsp_fallback {
+                let res = catch_unwind(AssertUnwindSafe(|| chain.process(&mut dsp_out)));
+                if res.is_err() {
+                    dsp_fallback = true;
+                    log::error!("studio DSP panicked — falling back to passthrough");
+                    shared.set_msg(Some("Studio DSP failed — running passthrough".into()));
+                    dsp_out.copy_from_slice(&ai_out);
+                } else {
+                    gr_db = gr_db * 0.8 + chain.gain_reduction_db() * 0.2;
+                }
+            } else {
+                gr_db = 0.0;
+            }
+
+            // 4. Phase-coherent crossfades (click-free RAW/ENHANCED + Studio toggling)
+            let gm_t = if controls.mode_enhanced.load(Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            };
+            let gs_t = if controls.studio_on.load(Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            };
+            let d_mode = (gm_t - g_mode) / n as f32;
+            let d_studio = (gs_t - g_studio) / n as f32;
+            let mut gm = g_mode;
+            let mut gs = g_studio;
+            for i in 0..n {
+                let enhanced = ai_out[i] + (dsp_out[i] - ai_out[i]) * gs;
+                let y = aligned_raw[i] + (enhanced - aligned_raw[i]) * gm;
+                frame[i] = y;
+                gm += d_mode;
+                gs += d_studio;
+            }
+            g_mode = gm_t;
+            g_studio = gs_t;
+
+            // 5. Independent 10-band Microphone Graphic Equalizer
+            let eqs = equalizers.lock().unwrap().clone();
+            mic_eq.process(&mut frame, &eqs.0);
+            eqs
+        };
 
         out_peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         out_rms_db = dbf(rms(&frame));
@@ -1234,7 +1290,9 @@ fn process_loop(
             if let Some(core) = slot.as_mut() {
                 if monitor_enabled || core.vol > 1e-4 {
                     monitor_frame.copy_from_slice(&frame);
-                    speaker_eq.process(&mut monitor_frame, &spk_cfg);
+                    if !controls.apo_bypass_local_speaker_eq.load(Ordering::Relaxed) {
+                        speaker_eq.process(&mut monitor_frame, &spk_cfg);
+                    }
                     push_sink(core, &monitor_frame, mon_gain);
                 } else {
                     monitor_frame.fill(0.0);

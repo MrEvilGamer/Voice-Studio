@@ -40,7 +40,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "tracker-runtime/eye-worker/": "tracker-runtime/eye-worker/"
+      "tracker-runtime/eye-worker/": "tracker-runtime/eye-worker/",
+      "vst/target/release/voice_studio_vst.dll": "voice_studio_vst.dll"
     }
   }
 }

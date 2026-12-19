@@ -187,3 +187,27 @@ fn latency_profiles_and_voice_isolator_meet_realtime_targets() {
         "VoiceIsolator took {avg_ms:.3} ms per 10 ms frame"
     );
 }
+
+#[test]
+fn apo_shared_memory_ipc_roundtrips_live_params() {
+    let m1 = voice_studio::apo_ipc::SharedMmap::open_or_create().expect("open mmap 1");
+    let m2 = voice_studio::apo_ipc::SharedMmap::open_or_create().expect("open mmap 2");
+    m1.state()
+        .blend_permille
+        .store(920, std::sync::atomic::Ordering::Release);
+    m1.state()
+        .warmth_permille
+        .store(640, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        m2.state()
+            .blend_permille
+            .load(std::sync::atomic::Ordering::Acquire),
+        920
+    );
+    assert_eq!(
+        m2.state()
+            .warmth_permille
+            .load(std::sync::atomic::Ordering::Acquire),
+        640
+    );
+}

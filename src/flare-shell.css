@@ -66,3 +66,9 @@ select option{background:#141a24;color:var(--text)}
 .tone-sculpt{margin-top:16px;padding-top:14px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:8px}
 .row.spaced.compact{margin-top:6px}
 .meter-value{font-family:var(--font-mono);font-size:9.5px;width:56px}
+
+.apo-live-box{background:linear-gradient(135deg,rgba(61,220,151,.05),rgba(79,124,255,.05));border:1px solid rgba(61,220,151,.22);border-radius:12px;padding:16px 18px;margin-bottom:14px;display:flex;flex-direction:column;gap:10px}
+.apo-live-box>.row .status-text{margin-left:auto}
+.apo-toggles{display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px dashed var(--border)}
+.apo-actions{gap:10px;margin-top:4px}
+.apo-actions .chip{flex:none;padding:8px 14px}

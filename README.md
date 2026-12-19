@@ -29,6 +29,11 @@ Built with **Tauri 2 + React/TypeScript** (UI) and **Rust** (MMCSS `"Pro Audio"`
 - **Sub-Millisecond SIMD Sinc Resampling**: Replaces 26 ms FFT overlap-add resamplers with AVX/SSE-accelerated `SincFixedIn` (`0.67 ms` algorithmic latency) when a device operates at 44.1 kHz or 96 kHz.
 - **Configurable Latency Profiles**: **Ultra-low (`5 ms`)**, **Low (`10 ms`)**, **Balanced (`15 ms`)**, and **Safe (`30 ms`)**, requesting matching fixed WASAPI periods on both capture and playback with adaptive proportional clock-drift control and stale-backlog trimming.
 
+### 4. Direct Equalizer APO Live Integration (`src-tauri/src/apo.rs`, `src-tauri/vst/`)
+- **Zero-Cable Direct Microphone Engine**: When Equalizer APO is installed on Windows, Voice Studio automatically deploys a self-contained 64-bit native VST2 plugin (`voice_studio_vst.dll`, ~316 KB) into Equalizer APO (`Stage: capture`) so your **real physical microphone** is enhanced directly inside Windows' `audiodg.exe` audio graph — **zero virtual cable needed, zero extra routing latency**, and no need to change your selected mic in Discord, FiveM, or OBS.
+- **Nanosecond Live Parameter Sync (Peace-Style Live Editing)**: Uses a lock-free cross-session memory-mapped shared page (`C:\Users\Public\VoiceStudio\live_ipc.bin`) between the desktop UI and `voice_studio_vst.dll` inside `audiodg.exe`, so dragging Noise Suppression, Smart Gate, Presets, Analog Warmth, Condenser Air, or the 10-band Mic EQ updates live in `< 2 ms` without reloading `config.txt` or resetting neural state, while streaming 60 fps `INPUT / OUTPUT / NOISE REMOVED / GR / VAD` telemetry back to the UI.
+- **System-Wide Speaker EQ & Peace Isolation**: Edits Equalizer APO's `Stage: pre-mix` biquad filters live so Voice Studio's 10-band Speaker/Headphones EQ shapes **all Windows audio** (Spotify, YouTube, Games, Discord) in real time, and automatically guards `Include: peace.txt` under `Stage: pre-mix post-mix` so Peace speaker curves never bleed onto capture microphones.
+
 ## Run & Build
 
 - **Dev**: `npm install`, then `npm run tauri dev` (`build.rs` automatically prepares optional resource directories on fresh clones).

@@ -1,0 +1,22 @@
+[package]
+name = "voice-studio-vst"
+version = "0.2.0"
+description = "Native 64-bit VST2 plugin running Voice Studio's Hybrid AI + 10K Studio vocal chain directly inside Equalizer APO"
+edition = "2021"
+
+[lib]
+name = "voice_studio_vst"
+crate-type = ["cdylib"]
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "debuginfo"

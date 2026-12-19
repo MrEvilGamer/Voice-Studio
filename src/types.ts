@@ -36,6 +36,22 @@ export interface DeviceSelection {
   bufferFrames: number;
 }
 
+export interface ApoStatus {
+  installed: boolean;
+  installPath: string | null;
+  configPath: string | null;
+  configWritable: boolean;
+  vstDeployed: boolean;
+  vstStreamingLive: boolean;
+  configLinked: boolean;
+  peaceDetected: boolean;
+  peaceIsolatedFromMic: boolean;
+  hookedMics: string[];
+  hookedSpeakers: string[];
+  activeMicHasApo: boolean;
+  activeSpeakerHasApo: boolean;
+}
+
 export interface Settings {
   inputDevice: string | null;
   monitorDevice: string | null;
@@ -54,6 +70,9 @@ export interface Settings {
   minimizeToTray: boolean;
   launchMinimized: boolean;
   quality: string;
+  apoDirectMic: boolean;
+  apoSystemSpeakerEq: boolean;
+  apoOverridePeace: boolean;
   micEq: EqConfig;
   speakerEq: EqConfig;
 }
@@ -63,6 +82,7 @@ export interface UiState {
   settings: Settings;
   selection: DeviceSelection;
   devices: DeviceLists;
+  apo: ApoStatus;
 }
 
 export interface EqConfig {

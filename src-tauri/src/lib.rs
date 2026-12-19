@@ -1,7 +1,9 @@
 //! Voice Studio — Tauri application layer: commands, events, tray,
-//! settings, autostart, logging.
+//! Equalizer APO live integration, settings, autostart, logging.
 
 pub mod ai;
+pub mod apo;
+pub mod apo_ipc;
 pub mod dsp;
 pub mod engine;
 mod eye_tracker;
@@ -10,11 +12,13 @@ pub mod testbed;
 pub mod virtual_mic;
 pub mod vsmic;
 
+use apo::{ApoBridge, ApoStatus};
 use engine::{Controls, DeviceLists, DeviceSelection, Engine, Snapshot};
 use serde_json::Value;
 use settings::Settings;
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,6 +31,8 @@ use winreg::RegKey;
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub settings: Mutex<Settings>,
+    pub apo: ApoBridge,
+    pub resource_dir: Mutex<Option<PathBuf>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +106,63 @@ fn set_autostart(enable: bool, launch_minimized: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn compute_apo_status(state: &AppState, lists: &DeviceLists) -> ApoStatus {
+    let s = state.settings.lock().unwrap().clone();
+    let def_in = lists
+        .inputs
+        .iter()
+        .find(|d| d.is_default)
+        .map(|d| d.name.as_str());
+    let def_out = lists
+        .outputs
+        .iter()
+        .find(|d| d.is_default)
+        .map(|d| d.name.as_str());
+    apo::detect_status(
+        &state.apo,
+        s.input_device.as_deref(),
+        def_in,
+        s.monitor_device.as_deref(),
+        def_out,
+    )
+}
+
+fn sync_apo_state(state: &AppState, write_apo_files: bool) -> Result<ApoStatus, String> {
+    let s = state.settings.lock().unwrap().clone();
+    state.apo.sync_live_params(&s);
+
+    if write_apo_files {
+        let res_dir = state.resource_dir.lock().unwrap().clone();
+        apo::apply_apo_configuration(&s, res_dir.as_deref())?;
+    }
+
+    let lists = Engine::list_devices();
+    let status = compute_apo_status(state, &lists);
+
+    let direct_mic_live = status.installed
+        && status.config_linked
+        && status.vst_deployed
+        && s.apo_direct_mic
+        && status.active_mic_has_apo;
+    let direct_spk_live = status.installed
+        && status.config_linked
+        && s.apo_system_speaker_eq
+        && status.active_speaker_has_apo;
+
+    state
+        .engine
+        .controls
+        .apo_bypass_local_dsp
+        .store(direct_mic_live, Ordering::Relaxed);
+    state
+        .engine
+        .controls
+        .apo_bypass_local_speaker_eq
+        .store(direct_spk_live, Ordering::Relaxed);
+
+    Ok(status)
+}
+
 // ---------------------------------------------------------------------------
 // App bootstrap
 // ---------------------------------------------------------------------------
@@ -109,8 +172,6 @@ pub fn run() {
     init_logging();
     log::info!("Voice Studio starting");
 
-    // Glue the processed stream to whatever virtual microphone backend exists
-    // (own driver preferred; VB-CABLE development fallback).
     match virtual_mic::auto_route_target(&settings.virtual_output) {
         Some(new) => {
             settings.virtual_output = if new.is_empty() { None } else { Some(new) };
@@ -120,7 +181,7 @@ pub fn run() {
                 settings.virtual_output
             );
         }
-        None => log::info!("no virtual microphone backend detected yet (setup available in UI)"),
+        None => log::info!("no virtual cable detected (Equalizer APO or UI setup available)"),
     }
 
     let controls = Arc::new(Controls::new());
@@ -162,9 +223,14 @@ pub fn run() {
     engine.set_preset_params(dsp::preset(&settings.preset));
     *engine.equalizers.lock().unwrap() = (settings.mic_eq.clone(), settings.speaker_eq.clone());
 
+    let apo_bridge = ApoBridge::new();
+    apo_bridge.sync_live_params(&settings);
+
     let state = AppState {
         engine,
         settings: Mutex::new(settings),
+        apo: apo_bridge,
+        resource_dir: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -177,6 +243,9 @@ pub fn run() {
             eye_tracker::eye_tracker_command,
             eye_tracker::eye_tracker_stop,
             get_ui_state,
+            get_apo_status,
+            set_apo_config,
+            open_apo_device_selector,
             set_input_device,
             set_monitor_device,
             set_virtual_output,
@@ -196,6 +265,16 @@ pub fn run() {
             virtual_mic_setup,
         ])
         .setup(|app| {
+            {
+                let app_state = app.state::<AppState>();
+                *app_state.resource_dir.lock().unwrap() = app.path().resource_dir().ok();
+                if let Err(e) = sync_apo_state(&app_state, true) {
+                    log::warn!("Equalizer APO initial sync: {e}");
+                } else {
+                    log::info!("Equalizer APO live integration synchronized");
+                }
+            }
+
             let handle = app.handle().clone();
             std::thread::spawn(move || event_pump(handle));
 
@@ -220,7 +299,6 @@ pub fn run() {
                 .build(app)?;
             app.manage(tray);
 
-            // launch minimized (setting or --minimized flag from autostart)
             let minimized = app
                 .state::<AppState>()
                 .settings
@@ -263,19 +341,59 @@ pub fn run() {
 
 fn event_pump(handle: AppHandle) {
     let state = handle.state::<AppState>();
+    let mut tick_count = 0u64;
     loop {
-        if let Some(snap) = state.engine.snapshot() {
+        if let Some(mut snap) = state.engine.snapshot() {
+            // When Direct Equalizer APO VST is active on the microphone, overlay real-time
+            // metering straight from `voice_studio_vst.dll` inside `audiodg.exe`!
+            if state
+                .engine
+                .controls
+                .apo_bypass_local_dsp
+                .load(Ordering::Relaxed)
+            {
+                if let Some(t) = state.apo.read_live_telemetry() {
+                    snap.input_rms_db = t.input_rms_db;
+                    snap.input_peak_db = t.input_peak_db;
+                    snap.output_rms_db = t.output_rms_db;
+                    snap.output_peak_db = t.output_peak_db;
+                    snap.clip = snap.clip || t.clip;
+                    snap.noise_removed_db = t.noise_removed_db;
+                    snap.gr_db = t.gr_db;
+                    snap.agc_db = t.agc_db;
+                    snap.vad = t.vad;
+                    snap.gate_open = t.gate_open;
+                    snap.proc_ms = t.proc_ms;
+                    if !state.engine.controls.monitor_on.load(Ordering::Relaxed) {
+                        // Zero virtual-cable routing hop: only the 10.0 ms neural window!
+                        snap.pipeline_ms = 10.0;
+                    }
+                    snap.ai_active = true;
+                    snap.dsp_active = true;
+                }
+            }
             let _ = handle.emit("engine-snapshot", &snap);
         }
+
         let mut devices_changed = false;
         while state.engine.poll_event().is_some() {
             devices_changed = true;
         }
         if devices_changed {
             log::info!("device list changed");
-            let _ = handle.emit("devices-changed", Engine::list_devices());
+            let lists = Engine::list_devices();
+            let _ = handle.emit("devices-changed", &lists);
             auto_route_apply(&state);
+            if let Ok(st) = sync_apo_state(&state, false) {
+                let _ = handle.emit("apo-status", &st);
+            }
+        } else if tick_count % 60 == 0 {
+            if let Ok(st) = sync_apo_state(&state, false) {
+                let _ = handle.emit("apo-status", &st);
+            }
         }
+
+        tick_count = tick_count.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(33));
     }
 }
@@ -291,6 +409,7 @@ pub struct UiState {
     pub settings: Settings,
     pub selection: DeviceSelection,
     pub devices: DeviceLists,
+    pub apo: ApoStatus,
 }
 
 #[tauri::command]
@@ -301,12 +420,43 @@ fn get_devices() -> DeviceLists {
 #[tauri::command]
 fn get_ui_state(state: State<AppState>) -> UiState {
     let settings = state.settings.lock().unwrap().clone();
+    let devices = Engine::list_devices();
+    let apo = compute_apo_status(&state, &devices);
     UiState {
         snapshot: state.engine.snapshot(),
         settings,
         selection: state.engine.current_selection(),
-        devices: Engine::list_devices(),
+        devices,
+        apo,
     }
+}
+
+#[tauri::command]
+fn get_apo_status(state: State<AppState>) -> ApoStatus {
+    let devices = Engine::list_devices();
+    compute_apo_status(&state, &devices)
+}
+
+#[tauri::command]
+fn set_apo_config(
+    state: State<AppState>,
+    direct_mic: bool,
+    system_speaker_eq: bool,
+    override_peace: bool,
+) -> Result<ApoStatus, String> {
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.apo_direct_mic = direct_mic;
+        s.apo_system_speaker_eq = system_speaker_eq;
+        s.apo_override_peace = override_peace;
+    }
+    persist(&state);
+    sync_apo_state(&state, true)
+}
+
+#[tauri::command]
+fn open_apo_device_selector() -> Result<(), String> {
+    apo::launch_device_selector()
 }
 
 fn sync_selection(state: &AppState) {
@@ -319,10 +469,12 @@ fn sync_selection(state: &AppState) {
     };
     drop(s);
     state.engine.apply_devices(sel);
+    let _ = sync_apo_state(state, false);
 }
 
 fn persist(state: &AppState) {
     let s = state.settings.lock().unwrap().clone();
+    state.apo.sync_live_params(&s);
     settings::save(&s);
 }
 
@@ -512,8 +664,7 @@ fn set_setting(state: State<AppState>, key: String, value: Value) {
 }
 
 // ---------------------------------------------------------------------------
-// Virtual microphone: backend abstraction (own driver preferred, VB-CABLE
-// temporary development fallback) + fully automated routing and setup.
+// Virtual microphone & Direct Equalizer APO status
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Serialize)]
@@ -521,14 +672,13 @@ fn set_setting(state: State<AppState>, key: String, value: Value) {
 pub struct VirtualMicStatus {
     /// "ready" | "setup-required" | "installing"
     pub status: String,
-    /// "own-driver" | "vb-cable" | null
+    /// "equalizer-apo" | "own-driver" | "vb-cable" | null
     pub backend: Option<String>,
     /// Microphone name the user should pick in Discord / FiveM / OBS.
     pub select_in_apps: Option<String>,
     pub message: String,
 }
 
-/// Applies the current backend's routing decision to settings + engine.
 fn auto_route_apply(state: &AppState) -> bool {
     let current = state.settings.lock().unwrap().virtual_output.clone();
     match virtual_mic::auto_route_target(&current) {
@@ -556,6 +706,30 @@ fn auto_route_apply(state: &AppState) -> bool {
 
 #[tauri::command]
 fn virtual_mic_status(state: State<AppState>) -> VirtualMicStatus {
+    let devices = Engine::list_devices();
+    let apo_st = compute_apo_status(&state, &devices);
+    let s_snap = state.settings.lock().unwrap().clone();
+
+    // Highest priority (0 ms virtual-cable latency!): Direct Equalizer APO on physical mic!
+    if apo_st.installed && apo_st.config_linked && apo_st.vst_deployed && s_snap.apo_direct_mic && apo_st.active_mic_has_apo {
+        let mic_name = s_snap
+            .input_device
+            .or_else(|| {
+                devices
+                    .inputs
+                    .iter()
+                    .find(|d| d.is_default)
+                    .map(|d| d.name.clone())
+            })
+            .or_else(|| apo_st.hooked_mics.first().cloned());
+        return VirtualMicStatus {
+            status: "ready".into(),
+            backend: Some("equalizer-apo".into()),
+            select_in_apps: mic_name,
+            message: "Direct Equalizer APO Live — zero virtual cable needed! Keep your real microphone selected in Discord, FiveM, and OBS.".into(),
+        };
+    }
+
     let info = virtual_mic::detect();
     let backend_name = match info.backend {
         virtual_mic::Backend::OwnDriver => Some("own-driver".to_string()),
@@ -563,13 +737,12 @@ fn virtual_mic_status(state: State<AppState>) -> VirtualMicStatus {
         virtual_mic::Backend::None => None,
     };
     let installing = virtual_mic::install_state() == 1;
-    let routed = {
-        let s = state.settings.lock().unwrap();
-        s.virtual_output
-            .as_deref()
-            .map(|v| v.contains("CABLE Input"))
-            .unwrap_or(false)
-    };
+    let routed = s_snap
+        .virtual_output
+        .as_deref()
+        .map(|v| v.contains("CABLE Input"))
+        .unwrap_or(false);
+
     let (status, message) = match info.backend {
         virtual_mic::Backend::OwnDriver => (
             "ready",
@@ -589,7 +762,7 @@ fn virtual_mic_status(state: State<AppState>) -> VirtualMicStatus {
         ),
         virtual_mic::Backend::None => (
             "setup-required",
-            "Setup required — one click installs the virtual microphone.".to_string(),
+            "Setup required — enable Equalizer APO on this mic or click Automatic setup for a virtual cable.".to_string(),
         ),
     };
     VirtualMicStatus {
@@ -626,9 +799,6 @@ fn vm_emit(app: &AppHandle, stage: &str, message: &str) {
     );
 }
 
-/// Fully automated VB-CABLE bring-up: reuse a local driver pack when present,
-/// otherwise download it; run the vendor installer elevated; wait for endpoints;
-/// auto-route and remember.
 fn run_vbcable_setup(app: AppHandle) {
     virtual_mic::set_install_state(1);
     let finish = |app: &AppHandle, msg: &str| {
@@ -753,6 +923,7 @@ fn set_equalizer(
     {
         return Err("EQ gains must be between -12 and +12 dB".into());
     }
+    let write_apo_files = target == "speaker";
     {
         let mut s = state.settings.lock().unwrap();
         if target == "mic" {
@@ -763,5 +934,8 @@ fn set_equalizer(
         *state.engine.equalizers.lock().unwrap() = (s.mic_eq.clone(), s.speaker_eq.clone());
     }
     persist(&state);
+    // Mic EQ updates in nanoseconds via SharedMmap (`persist` -> `sync_live_params`),
+    // while Speaker EQ updates Equalizer APO's `Stage: pre-mix` biquads live!
+    let _ = sync_apo_state(&state, write_apo_files);
     Ok(())
 }

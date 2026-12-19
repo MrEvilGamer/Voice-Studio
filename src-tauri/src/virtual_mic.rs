@@ -107,6 +107,10 @@ pub fn auto_route_target(current: &Option<String>) -> Option<String> {
                 _ => Some(target),
             }
         }
-        Backend::None => None,
+        Backend::None => match current {
+            // Clear stale VB-CABLE routing if VB-CABLE was uninstalled
+            Some(c) if c.contains("CABLE Input") => Some(String::new()),
+            _ => None,
+        },
     }
 }

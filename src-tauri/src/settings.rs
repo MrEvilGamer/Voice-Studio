@@ -24,6 +24,9 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     pub launch_minimized: bool,
     pub quality: String,
+    pub apo_direct_mic: bool,
+    pub apo_system_speaker_eq: bool,
+    pub apo_override_peace: bool,
     pub mic_eq: EqConfig,
     pub speaker_eq: EqConfig,
 }
@@ -48,6 +51,9 @@ impl Default for Settings {
             minimize_to_tray: true,
             launch_minimized: false,
             quality: "low".into(),
+            apo_direct_mic: true,
+            apo_system_speaker_eq: true,
+            apo_override_peace: false,
             mic_eq: EqConfig::default(),
             speaker_eq: EqConfig::default(),
         }

@@ -1,7 +1,14 @@
 fn main() {
     // Ensure Tauri resource directory exists on fresh clones even before
-    // building the optional bundled Python eye-tracker runtime.
+    // building the optional bundled Python eye-tracker runtime or VST2 DLL.
     let _ = std::fs::create_dir_all("tracker-runtime/eye-worker");
+    let vst_dll = std::path::Path::new("vst/target/release/voice_studio_vst.dll");
+    if !vst_dll.exists() {
+        if let Some(parent) = vst_dll.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(vst_dll, b"");
+    }
 
     // Compile vendored xiph RNNoise (C) — no bindgen, plain cc.
     // Always optimize RNNoise with O2/O3 even in dev builds so real-time 10 ms
