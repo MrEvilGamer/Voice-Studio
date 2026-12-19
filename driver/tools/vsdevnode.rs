@@ -1,83 +1,170 @@
-// vsdevnode — creates the ROOT\VoiceStudioMic device node so PnP installs
-// our driver (equivalent of `devcon install VoiceStudioMic.inf ROOT\VoiceStudioMic`).
-// Run elevated. Usage: vsdevnode.exe
-#![windows_subsystem = "windows"]
+// vsdevnode — creates the ROOT\VoiceStudioMic software device node so PnP binds
+// our VoiceStudioMic.inf driver (equivalent of `devcon install VoiceStudioMic.inf ROOT\VoiceStudioMic`).
+// Build: rustc -C opt-level=3 driver/tools/vsdevnode.rs -o driver/packaging/vsdevnode.exe
+// Run elevated after `pnputil /add-driver VoiceStudioMic.inf /install`.
 
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::ffi::c_void;
+use std::ptr;
 
-// SwDeviceCreate (Swdevice.dll, Windows 8+)
+type HswDevice = *mut c_void;
+type Handle = *mut c_void;
+
+#[repr(C)]
+struct SwDeviceCreateInfo {
+    cb_size: u32,
+    psz_instance_id: *const u16,
+    pszz_hardware_ids: *const u16,
+    pszz_compatible_ids: *const u16,
+    p_container_id: *const c_void,
+    capability_flags: u32,
+    psz_device_description: *const u16,
+    psz_device_location: *const u16,
+    p_security_descriptor: *const c_void,
+}
+
+type SwDeviceCreateCallback = extern "system" fn(
+    h_sw_device: HswDevice,
+    create_result: i32,
+    p_context: *mut c_void,
+    psz_device_instance_id: *const u16,
+);
+
 #[link(name = "Swdevice")]
 extern "system" {
     fn SwDeviceCreate(
-        enumerator: *const u16,
-        parent: *const u16,
-        property_keys: *const std::ffi::c_void,
-        cPropertyKeys: u32,
-        device_instance_id: *const u16,
-        flags: u32,
-        lifetime: u32,
-        callback: *const std::ffi::c_void,
-        context: *const std::ffi::c_void,
-        pszDeviceInstanceId: *mut u16,
-        cDeviceInstanceId: u32,
+        psz_enumerator_name: *const u16,
+        psz_parent_device_instance: *const u16,
+        p_create_info: *const SwDeviceCreateInfo,
+        c_property_count: u32,
+        p_properties: *const c_void,
+        p_callback: SwDeviceCreateCallback,
+        p_context: *mut c_void,
+        ph_sw_device: *mut HswDevice,
     ) -> i32;
+    fn SwDeviceSetLifetime(h_sw_device: HswDevice, lifetime: i32) -> i32;
+    fn SwDeviceClose(h_sw_device: HswDevice);
 }
 
-const SW_DEVICE_CREATE_ALLOW_DUAL_INSTANCE: u32 = 0x4;
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateEventW(
+        lp_event_attributes: *const c_void,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        lp_name: *const u16,
+    ) -> Handle;
+    fn SetEvent(h_event: Handle) -> i32;
+    fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+    fn CloseHandle(h_object: Handle) -> i32;
+}
+
+const SW_DEVICE_CAPABILITIES_REMOVABLE: u32 = 0x1;
+const SW_DEVICE_CAPABILITIES_SILENT_INSTALL: u32 = 0x2;
+const SW_DEVICE_CAPABILITIES_DRIVER_REQUIRED: u32 = 0x8;
+// SWDeviceLifetimeParentPresent = 1 keeps the device node alive independently of this helper process!
+const SW_DEVICE_LIFETIME_PARENT_PRESENT: i32 = 1;
+
+struct CallbackCtx {
+    event: Handle,
+    hr: i32,
+}
+
+extern "system" fn on_device_created(
+    _h_sw_device: HswDevice,
+    create_result: i32,
+    p_context: *mut c_void,
+    _psz_device_instance_id: *const u16,
+) {
+    unsafe {
+        let ctx = &mut *(p_context as *mut CallbackCtx);
+        ctx.hr = create_result;
+        SetEvent(ctx.event);
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Multi-string (REG_MULTI_SZ) UTF-16 buffer terminated by double NUL.
+fn wide_multi(s: &str) -> Vec<u16> {
+    s.encode_utf16()
+        .chain(std::iter::once(0))
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 fn main() {
-    // requires the INF to be staged first (pnputil /add-driver ... /install)
-    let enumerator = wide("");
+    let enumerator = wide("VoiceStudio");
     let parent = wide("HTREE\\ROOT\\0");
-    let id = wide("ROOT\\VoiceStudioMic");
+    let instance_id = wide("VoiceStudioMic");
+    let hw_ids = wide_multi("ROOT\\VoiceStudioMic");
+    let desc = wide("Voice Studio Microphone");
 
-    // HW keys that tell PnP which driver package matches
-    let mut props: Vec<u8> = Vec::new();
-    // DEVPROP_TYPE_STRING = 0x12: {A45C254E-DF1C-4EFD-8020-67D146A850E0},2 DeviceDesc
-    let mut push_str_prop = |key_guid: [u8; 16], pid: u32, value: &str| {
-        props.extend_from_slice(&key_guid);
-        props.extend_from_slice(&pid.to_le_bytes());
-        props.extend_from_slice(&0x12u32.to_le_bytes()); // DEVPROP_TYPE_STRING
-        let w = wide(value);
-        let bytes: Vec<u8> = w.iter().flat_map(|c| c.to_le_bytes()).collect();
-        props.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        props.extend_from_slice(&bytes);
+    let info = SwDeviceCreateInfo {
+        cb_size: std::mem::size_of::<SwDeviceCreateInfo>() as u32,
+        psz_instance_id: instance_id.as_ptr(),
+        pszz_hardware_ids: hw_ids.as_ptr(),
+        pszz_compatible_ids: ptr::null(),
+        p_container_id: ptr::null(),
+        capability_flags: SW_DEVICE_CAPABILITIES_REMOVABLE
+            | SW_DEVICE_CAPABILITIES_SILENT_INSTALL
+            | SW_DEVICE_CAPABILITIES_DRIVER_REQUIRED,
+        psz_device_description: desc.as_ptr(),
+        psz_device_location: ptr::null(),
+        p_security_descriptor: ptr::null(),
     };
-    push_str_prop(
-        [
-            0x4e, 0xa2, 0x25, 0xa4, 0x1c, 0xdf, 0xfd, 0x4e, 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8,
-            0x50, 0xe0,
-        ],
-        2,
-        "Voice Studio Virtual Microphone",
-    );
 
-    let mut instance = [0u16; 200];
-    let st = unsafe {
-        SwDeviceCreate(
+    unsafe {
+        let event = CreateEventW(ptr::null(), 1, 0, ptr::null());
+        if event.is_null() {
+            eprintln!("CreateEventW failed");
+            std::process::exit(1);
+        }
+        let mut ctx = CallbackCtx { event, hr: -1 };
+        let mut h_dev: HswDevice = ptr::null_mut();
+
+        let hr = SwDeviceCreate(
             enumerator.as_ptr(),
             parent.as_ptr(),
-            props.as_ptr() as *const _,
-            1,
-            id.as_ptr(),
-            SW_DEVICE_CREATE_ALLOW_DUAL_INSTANCE,
-            0, // lifetime: until reboot/delete
-            std::ptr::null(),
-            std::ptr::null(),
-            instance.as_mut_ptr(),
-            200,
-        )
-    };
-    if st == 0 {
-        println!("Voice Studio virtual microphone device created.");
-    } else {
-        eprintln!("SwDeviceCreate failed: HRESULT 0x{:08X}", st as u32);
-        std::process::exit(1);
+            &info,
+            0,
+            ptr::null(),
+            on_device_created,
+            &mut ctx as *mut CallbackCtx as *mut c_void,
+            &mut h_dev,
+        );
+        if hr < 0 {
+            eprintln!("SwDeviceCreate failed: HRESULT 0x{:08X}", hr as u32);
+            CloseHandle(event);
+            std::process::exit(1);
+        }
+
+        WaitForSingleObject(event, 15_000);
+        if ctx.hr < 0 {
+            eprintln!(
+                "SwDeviceCreate callback failed: HRESULT 0x{:08X}",
+                ctx.hr as u32
+            );
+            SwDeviceClose(h_dev);
+            CloseHandle(event);
+            std::process::exit(1);
+        }
+
+        // Persist node lifetime to parent (ROOT) so closing vsdevnode.exe doesn't tear down the mic!
+        let hr_life = SwDeviceSetLifetime(h_dev, SW_DEVICE_LIFETIME_PARENT_PRESENT);
+        if hr_life < 0 {
+            eprintln!(
+                "SwDeviceSetLifetime failed: HRESULT 0x{:08X}",
+                hr_life as u32
+            );
+            SwDeviceClose(h_dev);
+            CloseHandle(event);
+            std::process::exit(1);
+        }
+
+        SwDeviceClose(h_dev);
+        CloseHandle(event);
+        println!("Voice Studio virtual microphone device node created and persisted.");
     }
-    let _ = Path::new("C:\\Windows\\System32").exists();
 }

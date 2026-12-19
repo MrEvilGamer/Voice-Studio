@@ -4,19 +4,21 @@
 //! Protocol: the driver exposes a control device `\\.\VoiceStudioMic`.
 //!   IOCTL_VSM_GET_VERSION  — handshake, returns protocol version
 //!   IOCTL_VSM_PUSH_AUDIO   — payload: N × f32 samples @ 48 kHz mono
-//! The engine calls [`push_frame`] once per processed 10 ms frame; a writer
-//! thread owns the device handle. Everything is inert until the driver is
-//! actually installed on the machine.
+//!   IOCTL_VSM_FLUSH        — resets kernel ring buffer state
+//! The engine calls [`push_frame`] once per processed 10 ms frame; an event-woken
+//! Pro Audio writer thread owns the device handle with sub-millisecond dispatch.
 
 use rtrb::RingBuffer;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 pub const DEVICE_PATH: &str = "\\\\.\\VoiceStudioMic";
 
 const IOCTL_VSM_GET_VERSION: u32 = ctl_code(0x22, 0, 0x800, 0); // METHOD_BUFFERED
 const IOCTL_VSM_PUSH_AUDIO: u32 = ctl_code(0x22, 0, 0x801, 0);
+const IOCTL_VSM_FLUSH: u32 = ctl_code(0x22, 0, 0x802, 0);
 const VSM_PROTOCOL_VERSION: u32 = 1;
 
 const fn ctl_code(device_type: u32, access: u32, function: u32, method: u32) -> u32 {
@@ -72,13 +74,18 @@ fn open_device() -> *mut core::ffi::c_void {
     }
 }
 
+struct WriterHandle {
+    tx: rtrb::Producer<f32>,
+    thread: Thread,
+}
+
 static STREAMING: AtomicBool = AtomicBool::new(false);
-static CHANNEL: std::sync::Mutex<Option<rtrb::Producer<f32>>> = std::sync::Mutex::new(None);
+static CHANNEL: Mutex<Option<WriterHandle>> = Mutex::new(None);
 
 /// True when the driver's control device exists. Cached briefly so per-frame
 /// callers never hammer CreateFileW.
 pub fn is_driver_present() -> bool {
-    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap();
     if let Some((t, v)) = cache.as_ref() {
         if t.elapsed() < Duration::from_secs(2) {
@@ -99,33 +106,37 @@ pub fn is_streaming() -> bool {
 }
 
 /// Engine hook: called once per processed 10 ms frame.
-/// First call opens the channel and spawns the writer thread (lazily — the
-/// driver is normally absent, making this a no-op).
+/// Lazily opens the channel and spawns the Pro Audio writer thread; wakes it
+/// immediately via `Thread::unpark()` (avoiding Windows' 15.6 ms timer sleep).
 pub fn push_frame(frame: &[f32]) {
     let mut guard = CHANNEL.lock().unwrap();
     if guard.is_none() {
         if !is_driver_present() {
             return;
         }
-        let (tx, rx) = RingBuffer::<f32>::new(9600);
+        let (tx, rx) = RingBuffer::<f32>::new(4800); // max 100 ms ring
         match std::thread::Builder::new()
             .name("vsmic-writer".into())
             .spawn(move || writer_loop(rx))
         {
-            Ok(_) => {
+            Ok(join) => {
                 STREAMING.store(true, Ordering::SeqCst);
                 log::info!("vsmic: streaming processed audio to {DEVICE_PATH}");
-                *guard = Some(tx);
+                *guard = Some(WriterHandle {
+                    tx,
+                    thread: join.thread().clone(),
+                });
             }
             Err(_) => return,
         }
     }
-    if let Some(tx) = guard.as_mut() {
+    if let Some(writer) = guard.as_mut() {
         for &s in frame {
-            if tx.push(s).is_err() {
+            if writer.tx.push(s).is_err() {
                 break; // writer stalled; drop rather than block the engine
             }
         }
+        writer.thread.unpark();
     }
 }
 
@@ -133,14 +144,19 @@ struct ChannelGuard;
 impl Drop for ChannelGuard {
     fn drop(&mut self) {
         STREAMING.store(false, Ordering::SeqCst);
-        log::info!("vsmic: writer stopped (driver gone?)");
+        // Clear CHANNEL so future push_frame calls automatically reconnect
+        // if the driver restarts or is reinstalled.
+        if let Ok(mut guard) = CHANNEL.lock() {
+            *guard = None;
+        }
+        log::info!("vsmic: writer stopped");
     }
 }
 
 fn writer_loop(mut rx: rtrb::Consumer<f32>) -> ChannelGuard {
+    let _mmcss = crate::engine::MmcssGuard::new();
     let handle = open_device();
     if handle as isize == INVALID_HANDLE_VALUE {
-        // driver vanished between check and open
         std::thread::sleep(Duration::from_millis(50));
         return ChannelGuard;
     }
@@ -163,13 +179,33 @@ fn writer_loop(mut rx: rtrb::Consumer<f32>) -> ChannelGuard {
         unsafe { CloseHandle(handle) };
         return ChannelGuard;
     }
+    // Flush any stale ring samples in the kernel driver upon fresh connection
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_VSM_FLUSH,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null(),
+        );
+    }
 
+    let mut buf = [0f32; 480];
     loop {
-        // wait until a full frame is available (10 ms)
         while rx.slots() < 480 {
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::park_timeout(Duration::from_millis(10));
+            if rx.is_abandoned() {
+                unsafe { CloseHandle(handle) };
+                return ChannelGuard;
+            }
         }
-        let mut buf = [0f32; 480];
+        // Prevent ring latency buildup if the writer was briefly delayed
+        while rx.slots() > 480 * 3 {
+            let _ = rx.pop();
+        }
         for slot in buf.iter_mut() {
             *slot = rx.pop().unwrap_or(0.0);
         }

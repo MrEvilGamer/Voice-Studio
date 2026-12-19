@@ -1,4 +1,4 @@
-//! Local-first settings persisted to %APPDATA%\AI Voice Studio\settings.json.
+//! Local-first settings persisted to %APPDATA%\Voice Studio\settings.json.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -11,8 +11,11 @@ pub struct Settings {
     pub monitor_device: Option<String>,
     pub virtual_output: Option<String>,
     pub noise_strength: u32,
+    pub smart_gate: bool,
     pub studio_enhance: bool,
     pub preset: String,
+    pub warmth: u32,
+    pub air_boost: u32,
     pub monitor_enabled: bool,
     pub monitor_volume: u32,
     pub auto_gain: bool,
@@ -31,9 +34,12 @@ impl Default for Settings {
             input_device: None,
             monitor_device: None,
             virtual_output: None,
-            noise_strength: 75,
+            noise_strength: 85,
+            smart_gate: true,
             studio_enhance: true,
-            preset: "studio".into(),
+            preset: "flagship".into(),
+            warmth: 55,
+            air_boost: 55,
             monitor_enabled: false,
             monitor_volume: 80,
             auto_gain: true,
@@ -41,7 +47,7 @@ impl Default for Settings {
             start_with_windows: false,
             minimize_to_tray: true,
             launch_minimized: false,
-            quality: "balanced".into(),
+            quality: "low".into(),
             mic_eq: EqConfig::default(),
             speaker_eq: EqConfig::default(),
         }
@@ -66,8 +72,17 @@ pub fn load() -> Settings {
             .join("AI Voice Studio/settings.json")
     };
     match fs::read_to_string(&path) {
-        Ok(txt) => match serde_json::from_str(&txt) {
-            Ok(s) => s,
+        Ok(txt) => match serde_json::from_str::<Settings>(&txt) {
+            Ok(mut s) => {
+                s.noise_strength = s.noise_strength.min(100);
+                s.warmth = s.warmth.min(100);
+                s.air_boost = s.air_boost.min(100);
+                s.monitor_volume = s.monitor_volume.min(100);
+                if !crate::dsp::PRESET_NAMES.contains(&s.preset.as_str()) {
+                    s.preset = "flagship".into();
+                }
+                s
+            }
             Err(e) => {
                 eprintln!("settings parse error: {e}");
                 Settings::default()
@@ -85,13 +100,28 @@ pub fn save(s: &Settings) {
     }
 }
 
-/// Output stream buffer frames for the "processing quality" setting.
+/// Target WASAPI stream buffer frames (@ 48 kHz equivalent) for latency profile.
 pub fn quality_buffer(quality: &str) -> u32 {
     match quality {
-        "low" => 480,   // ~10 ms — lowest latency
-        "safe" => 1920, // ~40 ms — maximum stability
-        _ => 960,       // balanced ~20 ms
+        "ultra" => 240, // ~5 ms — ultra-low latency
+        "low" => 480,   // ~10 ms — low latency
+        "safe" => 1440, // ~30 ms — maximum stability
+        _ => 720,       // balanced ~15 ms
     }
+}
+
+/// Target sink ring buffer lead-in samples scaled to the output sample rate.
+pub fn quality_prefill(buffer_frames_48k: u32, sink_rate: usize) -> usize {
+    let ms_num = if buffer_frames_48k <= 240 {
+        5 // 5 ms in Ultra-low
+    } else if buffer_frames_48k <= 480 {
+        7 // 7 ms in Low
+    } else if buffer_frames_48k <= 720 {
+        10 // 10 ms in Balanced
+    } else {
+        18 // 18 ms in Safe
+    };
+    ((sink_rate * ms_num) / 1000).max(120)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -101,6 +131,7 @@ pub struct EqConfig {
     pub gains: [f32; 10],
     pub preamp: f32,
 }
+
 impl Default for EqConfig {
     fn default() -> Self {
         Self {

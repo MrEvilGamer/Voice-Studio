@@ -1,13 +1,15 @@
-//! Offline verification: synthesizes noisy "voice", runs the real AI + DSP
-//! pipeline, writes in/out WAVs and asserts real noise reduction without
-//! harming the voice band. Run: cargo run --example pipeline_test
+//! Offline verification: generates real Windows SAPI TTS speech (48 kHz mono),
+//! mixes stationary fan noise + 100 Hz hum + mechanical keyboard click bursts,
+//! runs the full VoiceIsolator + speech-gated AGC + flagship StudioChain pipeline,
+//! writes in/out WAVs, and verifies deep noise suppression + voice preservation + ceiling.
+//! Run: cargo run --release --example pipeline_test
 
-use voice_studio::ai::Denoiser;
+use voice_studio::ai::VoiceIsolator;
 use voice_studio::dsp::{preset, Agc, StudioChain};
 
 const FS: usize = 48000;
 
-/// Stationary "room" noise: lowpassed white + 100 Hz hum + keyboard clicks.
+/// Stationary "room" noise: lowpassed white fan hiss + 100 Hz hum + mechanical keyboard clicks.
 struct NoiseGen {
     state: f32,
     lp: f32,
@@ -19,20 +21,19 @@ impl NoiseGen {
         Self {
             state: 12.345,
             lp: 0.0,
-            next_click: 0.7,
+            next_click: 0.45,
         }
     }
     fn next(&mut self, t: f32) -> f32 {
-        // cheap deterministic white noise
         self.state = (self.state * 16807.0 + 0.317).sin() * 43758.5453;
         let w = self.state.fract() * 2.0 - 1.0;
-        self.lp += 0.12 * (w - self.lp); // ~1 kHz lowpass → fan-ish
-        let mut n = self.lp * 0.012 + (2.0 * std::f32::consts::PI * 100.0 * t).sin() * 0.004;
-        if (t - self.next_click).abs() < 0.005 {
+        self.lp += 0.12 * (w - self.lp);
+        let mut n = self.lp * 0.014 + (2.0 * std::f32::consts::PI * 100.0 * t).sin() * 0.005;
+        if (t - self.next_click).abs() < 0.003 {
             self.state = (self.state * 4231.7 + 7.1).sin() * 9137.231;
-            n += self.state.fract() * 0.15; // keyboard click burst
-            if t > self.next_click + 0.005 {
-                self.next_click += 0.55;
+            n += self.state.fract() * 0.18; // mechanical keyboard click burst
+            if t > self.next_click + 0.003 {
+                self.next_click += 0.42;
             }
         }
         n
@@ -40,7 +41,7 @@ impl NoiseGen {
 }
 
 fn rms_db(buf: &[f32]) -> f32 {
-    let e = buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32;
+    let e = buf.iter().map(|s| s * s).sum::<f32>() / buf.len().max(1) as f32;
     if e > 1e-18 {
         10.0 * e.log10()
     } else {
@@ -91,113 +92,126 @@ fn read_wav_i16(path: &std::path::Path) -> Option<(Vec<f32>, u32)> {
     Some((samples, rate))
 }
 
-fn band_rms_db(buf: &[f32], lo: f32, hi: f32) -> f32 {
-    // naive Goertzel-style band energy over strided segments
-    let n = buf.len();
-    let mut energy = 0.0;
-    let mut count = 0usize;
-    let step = 4;
-    for i in (0..n - 8).step_by(step) {
-        let t0 = i as f32 / FS as f32;
-        let w_lo = 2.0 * std::f32::consts::PI * lo;
-        let w_hi = 2.0 * std::f32::consts::PI * hi;
-        let mut acc_lo = 0.0f32;
-        let mut acc_hi = 0.0f32;
-        for j in 0..8 {
-            let t = t0 + j as f32 / FS as f32;
-            acc_lo += buf[i + j] * (w_lo * t).sin();
-            acc_hi += buf[i + j] * (w_hi * t).sin();
+fn ensure_speech_wav(path: &std::path::Path) -> (Vec<f32>, u32) {
+    if let Some((s, r)) = read_wav_i16(path) {
+        if r == 48000 && s.len() > FS * 2 {
+            return (s, r);
         }
-        energy += (acc_lo * acc_lo + acc_hi * acc_hi) as f64;
-        count += 1;
     }
-    let e = (energy / count.max(1) as f64) as f32;
-    if e > 1e-18 {
-        10.0 * e.log10()
-    } else {
-        -100.0
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
+    let ps_cmd = format!(
+        "Add-Type -AssemblyName System.Speech; \
+         $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+         $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(48000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); \
+         $s.SetOutputToWaveFile('{}', $fmt); \
+         $s.Speak('Testing Voice Studio ten thousand dollar microphone vocal processing chain with deep neural noise suppression and ultra low latency.'); \
+         $s.Dispose()",
+        path.display()
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps_cmd])
+        .status();
+
+    if let Some((s, r)) = read_wav_i16(path) {
+        if r == 48000 && !s.is_empty() {
+            return (s, r);
+        }
+    }
+
+    // Headless fallback: voiced harmonic formant sequence @ 48 kHz
+    let n = FS * 6;
+    let mut synth = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / FS as f32;
+        let syllable_env = ((t * 3.2 * std::f32::consts::PI).sin().abs()).powf(0.6);
+        let f0 = 135.0 + 18.0 * (t * 2.1).sin();
+        let mut v = 0.0f32;
+        for h in 1..=14 {
+            let hf = f0 * h as f32;
+            let formant = 1.0 / (1.0 + ((hf - 650.0) / 350.0).powi(2))
+                + 0.55 / (1.0 + ((hf - 2400.0) / 500.0).powi(2));
+            v += (2.0 * std::f32::consts::PI * hf * t).sin() * formant / (h as f32).sqrt();
+        }
+        synth.push(v * syllable_env * 0.14);
+    }
+    let _ = voice_studio::testbed::write_wav_i16(path, &synth, 48000);
+    (synth, 48000)
 }
 
 fn main() {
-    // Real speech from Windows TTS (SAPI), mixed with synthetic room noise.
-    let speech_path = std::env::temp_dir()
-        .join("ai-voice-studio-test")
-        .join("speech.wav");
-    let (speech_src, speech_rate) = read_wav_i16(&speech_path).unwrap_or_else(|| {
-        panic!(
-            "missing {}, generate with SAPI TTS first",
-            speech_path.display()
-        )
-    });
+    let out_dir = std::env::temp_dir().join("voice-studio-test");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let speech_path = out_dir.join("speech.wav");
+    let (speech_src, speech_rate) = ensure_speech_wav(&speech_path);
     assert_eq!(speech_rate, 48000, "TTS wav must be 48 kHz mono");
 
     let dur = 8.0f32;
     let n_samples = (dur * FS as f32) as usize;
 
-    // speech envelope: silent first second (noise-only), then TTS speech.
-    // Levels approximate a decent microphone: speech ~25 dB above the noise bed.
+    // 0.0..1.2 s: pure room noise + hum + keyboard clicks; 1.2..8.0 s: speech + noise
     let mut noisy = Vec::with_capacity(n_samples);
     let mut gen = NoiseGen::new();
     for i in 0..n_samples {
         let t = i as f32 / FS as f32;
-        let v = if t >= 1.0 {
-            let idx = ((t - 1.0) * FS as f32) as usize;
+        let v = if t >= 1.2 {
+            let idx = ((t - 1.2) * FS as f32) as usize;
             speech_src.get(idx).copied().unwrap_or(0.0)
         } else {
             0.0
         };
-        noisy.push(v * 2.2 + gen.next(t));
+        noisy.push(v * 0.85 + gen.next(t));
     }
 
-    // A/B comparison on identical input, exactly like the app's RAW/ENHANCED.
-    // Three paths isolate each stage:
-    //   RAW  = AGC only
-    //   AI   = AGC → RNNoise (100% wet)
-    //   FULL = AGC → RNNoise → studio chain (as shipped, ENHANCED + Studio ON)
-    let run = |enhanced: bool, studio: bool| -> Vec<f32> {
-        let mut chain = StudioChain::new(FS as f32, preset("studio"));
+    let run = |enhanced: bool, studio: bool| -> (Vec<f32>, f32) {
+        let mut chain = StudioChain::new(FS as f32, preset("flagship"));
         let mut agc = Agc::new(chain.params().agc_target_db, true);
-        let mut denoiser = Denoiser::new().expect("RNNoise init");
+        let mut isolator = VoiceIsolator::new().expect("VoiceIsolator init");
         let mut out = Vec::with_capacity(n_samples);
         let mut buf = vec![0.0f32; 480];
         let mut i = 0;
+        let t_start = std::time::Instant::now();
+        let mut frames = 0usize;
         while i + 480 <= n_samples {
             buf.copy_from_slice(&noisy[i..i + 480]);
-            agc.process(&mut buf);
             if enhanced {
-                denoiser.process(&mut buf);
+                let metrics = isolator.process(&mut buf, 1.0, true);
+                agc.process_with_vad(&mut buf, metrics.vad);
                 if studio {
                     chain.process(&mut buf);
                 }
+            } else {
+                agc.process_with_vad(&mut buf, 1.0);
             }
             out.extend_from_slice(&buf);
             i += 480;
+            frames += 1;
         }
-        out
+        let avg_ms = t_start.elapsed().as_secs_f32() * 1000.0 / frames.max(1) as f32;
+        (out, avg_ms)
     };
-    let raw = run(false, false);
-    let ai = run(true, false);
-    let enhanced = run(true, true);
+
+    let (raw, _) = run(false, false);
+    let (ai, _) = run(true, false);
+    let (enhanced, proc_ms_per_10ms) = run(true, true);
 
     let seg = |a: f32, b: f32, s: &[f32]| {
         let a = (a * FS as f32) as usize;
-        let b = (b * FS as f32) as usize;
+        let b = ((b * FS as f32) as usize).min(s.len());
         s[a..b].to_vec()
     };
-    // noise cut and voice preservation measured against the AI stage alone,
-    // so compression/limiting dynamics don't count as "voice destroyed"
-    let noise_cut = rms_db(&seg(0.1, 0.9, &raw)) - rms_db(&seg(0.1, 0.9, &ai));
-    let voice_full_raw = rms_db(&seg(2.0, 6.5, &raw));
-    let voice_full_ai = rms_db(&seg(2.0, 6.5, &ai));
+
+    let noise_cut_ai = rms_db(&seg(0.15, 1.1, &raw)) - rms_db(&seg(0.15, 1.1, &ai));
+    let noise_cut_full = rms_db(&seg(0.15, 1.1, &raw)) - rms_db(&seg(0.15, 1.1, &enhanced));
+    let voice_full_raw = rms_db(&seg(2.0, 6.2, &raw));
+    let voice_full_ai = rms_db(&seg(2.0, 6.2, &ai));
     let voice_full_delta = voice_full_ai - voice_full_raw;
-    let voice_full_enh = rms_db(&seg(2.0, 6.5, &enhanced));
+    let voice_full_enh = rms_db(&seg(2.0, 6.2, &enhanced));
     let voice_full_enh_delta = voice_full_enh - voice_full_raw;
 
     let peak = enhanced.iter().fold(0.0f32, |m, s| m.max(s.abs()));
 
-    let out_dir = std::env::temp_dir().join("ai-voice-studio-test");
-    let _ = std::fs::create_dir_all(&out_dir);
     let in_path = out_dir.join("pipeline_in.wav");
     let out_path = out_dir.join("pipeline_out.wav");
     voice_studio::testbed::write_wav_i16(&in_path, &noisy, FS as u32).unwrap();
@@ -205,32 +219,40 @@ fn main() {
 
     println!("wrote {} and {}", in_path.display(), out_path.display());
     println!(
-        "noise-only segment: RAW {:.1} dB → AI {:.1} dB  (reduction {:.1} dB)",
-        rms_db(&seg(0.1, 0.9, &raw)),
-        rms_db(&seg(0.1, 0.9, &ai)),
-        noise_cut
+        "noise-only segment: RAW {:.1} dB -> AI {:.1} dB (cut {:.1} dB) -> FULL {:.1} dB (cut {:.1} dB)",
+        rms_db(&seg(0.15, 1.1, &raw)),
+        rms_db(&seg(0.15, 1.1, &ai)),
+        noise_cut_ai,
+        rms_db(&seg(0.15, 1.1, &enhanced)),
+        noise_cut_full
     );
-    println!("voice segment full-band: RAW {:.1} dB → AI {:.1} dB (delta {:+.1} dB) → FULL {:+.1} dB vs RAW",
-        voice_full_raw, voice_full_ai, voice_full_delta, voice_full_enh_delta);
     println!(
-        "output peak (FULL): {:.3} (ceiling -1.5 dBFS = 0.841)",
-        peak
+        "voice segment: RAW {:.1} dB -> AI {:.1} dB (delta {:+.1} dB) -> FULL {:.1} dB ({:+.1} dB vs RAW)",
+        voice_full_raw, voice_full_ai, voice_full_delta, voice_full_enh, voice_full_enh_delta
+    );
+    println!(
+        "output peak (FULL): {:.3} (ceiling -1.5 dBFS = 0.841) | CPU per 10 ms frame: {:.3} ms",
+        peak, proc_ms_per_10ms
     );
 
     let mut failed = false;
-    if noise_cut < 8.0 {
-        println!("FAIL: noise reduction {:.1} dB < 8 dB", noise_cut);
+    if noise_cut_ai < 20.0 {
+        println!("FAIL: AI+gate noise reduction {:.1} dB < 20 dB", noise_cut_ai);
         failed = true;
     }
-    if voice_full_delta < -4.5 {
-        println!(
-            "FAIL: AI stage dropped voice by {:+.1} dB",
-            voice_full_delta
-        );
+    if voice_full_delta < -3.5 {
+        println!("FAIL: AI stage dropped voice by {:+.1} dB", voice_full_delta);
         failed = true;
     }
     if peak > 0.85 {
         println!("FAIL: output peak {:.3} above ceiling", peak);
+        failed = true;
+    }
+    if proc_ms_per_10ms > 1.5 {
+        println!(
+            "FAIL: processing time {:.3} ms/frame exceeds 1.5 ms budget",
+            proc_ms_per_10ms
+        );
         failed = true;
     }
     if enhanced.iter().any(|s| !s.is_finite()) {
@@ -240,5 +262,5 @@ fn main() {
     if failed {
         std::process::exit(1);
     }
-    println!("PASS: pipeline reduces noise while preserving voice");
+    println!("PASS: flagship pipeline delivers >20 dB noise suppression, <1.5 ms compute, and rich vocal level");
 }

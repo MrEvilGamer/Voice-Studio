@@ -3,9 +3,6 @@
 //! Preferred backend: our own kernel driver (VoiceStudioMic — see driver/).
 //! Temporary development fallback: VB-CABLE, fully automated (detect, install,
 //! route, remember) and removed without ceremony once the signed driver ships.
-//!
-//! The user never configures routing: this module decides where the processed
-//! stream goes and keeps that decision applied across launches.
 
 use crate::engine::Engine;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -40,19 +37,23 @@ pub fn set_install_state(v: u8) {
 pub fn detect() -> BackendInfo {
     let lists = Engine::list_devices();
 
-    // Preferred: our own kernel driver.
-    let own_ready = lists
+    // Preferred: our own kernel driver (matches INF FriendlyName or PnP Output label).
+    let own_capture = lists
         .inputs
         .iter()
-        .any(|d| d.name.contains("Voice Studio Microphone"))
-        && crate::vsmic::is_driver_present();
-    if own_ready {
-        return BackendInfo {
-            backend: Backend::OwnDriver,
-            ready: true,
-            playback_device: None,
-            capture_name: Some("Voice Studio Microphone".into()),
-        };
+        .find(|d| {
+            d.name.contains("Voice Studio Microphone") || d.name.contains("Voice Studio (Output)")
+        })
+        .map(|d| d.name.clone());
+    if let Some(cap_name) = own_capture {
+        if crate::vsmic::is_driver_present() {
+            return BackendInfo {
+                backend: Backend::OwnDriver,
+                ready: true,
+                playback_device: None,
+                capture_name: Some(cap_name),
+            };
+        }
     }
 
     // Fallback: VB-CABLE.
@@ -62,12 +63,18 @@ pub fn detect() -> BackendInfo {
         .find(|d| d.name.contains("CABLE Input"))
         .map(|d| d.name.clone());
     if let Some(cin) = cable_in {
-        let capture = lists.inputs.iter().any(|d| d.name.contains("CABLE Output"));
+        let capture_dev = lists
+            .inputs
+            .iter()
+            .find(|d| d.name.contains("CABLE Output"))
+            .map(|d| d.name.clone());
         return BackendInfo {
             backend: Backend::VbCable,
-            ready: capture,
+            ready: capture_dev.is_some(),
             playback_device: Some(cin),
-            capture_name: Some("CABLE Output (VB-Audio Virtual Cable)".into()),
+            capture_name: Some(
+                capture_dev.unwrap_or_else(|| "CABLE Output (VB-Audio Virtual Cable)".into()),
+            ),
         };
     }
 

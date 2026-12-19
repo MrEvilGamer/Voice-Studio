@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { EqConfig } from './types';
 const frequencies=['31','62','125','250','500','1k','2k','4k','8k','16k'];
-const presets:Record<string,number[]>={Flat:[0,0,0,0,0,0,0,0,0,0],Warm:[2,3,2,1,0,0,-1,-1,-2,-2],Clarity:[-3,-2,-2,-1,0,1,3,3,2,1],Vocal:[-5,-3,-1,0,1,2,3,2,0,-1],Bass:[5,4,3,1,0,0,0,-1,-1,0],Gaming:[-3,-2,-1,0,0,1,3,4,2,0],Podcast:[-4,-3,-1,1,1,2,2,0,-1,-2]};
+const presets:Record<string,number[]>={Flat:[0,0,0,0,0,0,0,0,0,0],'10K Studio':[-4,-2,2,-3,0,1,2,3,2,3],Warm:[2,3,2,1,0,0,-1,-1,-2,-2],Clarity:[-3,-2,-2,-1,0,1,3,3,2,1],Vocal:[-5,-3,-1,0,1,2,3,2,0,-1],Bass:[5,4,3,1,0,0,0,-1,-1,0],Gaming:[-3,-2,-1,0,0,1,3,4,2,0],Podcast:[-4,-3,-1,1,1,2,2,0,-1,-2]};
 export function Equalizer({target,config,onChange}:{target:string;config:EqConfig;onChange:(c:EqConfig)=>Promise<void>}) {
  const input=useRef<HTMLInputElement>(null); const [message,setMessage]=useState('');
  const apply=(c:EqConfig)=>{setMessage('');onChange(c).catch(e=>setMessage(String(e)));};

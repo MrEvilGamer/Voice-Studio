@@ -8,6 +8,8 @@ export interface Snapshot {
   outputPeakDb: number;
   clip: boolean;
   noiseRemovedDb: number;
+  grDb: number;
+  gateOpen: boolean;
   procMs: number;
   pipelineMs: number;
   aiActive: boolean;
@@ -39,8 +41,11 @@ export interface Settings {
   monitorDevice: string | null;
   virtualOutput: string | null;
   noiseStrength: number;
+  smartGate: boolean;
   studioEnhance: boolean;
   preset: string;
+  warmth: number;
+  airBoost: number;
   monitorEnabled: boolean;
   monitorVolume: number;
   autoGain: boolean;
@@ -60,4 +65,8 @@ export interface UiState {
   devices: DeviceLists;
 }
 
-export interface EqConfig { enabled: boolean; gains: number[]; preamp: number; }
+export interface EqConfig {
+  enabled: boolean;
+  gains: number[];
+  preamp: number;
+}

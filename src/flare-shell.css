@@ -3,7 +3,7 @@
    fixed 52px top bar and an independent page scroller. */
 :root {
   --bg:#0b0e14;--card:#0e1219;--card2:#141a24;--text:#eef1f6;
-  --dim:#8b96a8;--dim2:#707b8e;--accent:#ff8a3d;--accent2:#4f7cff;
+  --dim:#8b96a8;--dim2:#707b8e;--muted:#8b96a8;--accent:#ff8a3d;--accent2:#4f7cff;
   --border:rgba(255,255,255,.08);--border-strong:rgba(255,255,255,.16);
   --font-display:'Space Grotesk','Sora',sans-serif;
   --font-mono:'IBM Plex Mono',ui-monospace,monospace;
@@ -60,3 +60,9 @@ select option{background:#141a24;color:var(--text)}
 @media(max-width:1050px){.page-scroll{padding:20px 28px 36px}}
 @media(max-width:870px){.page-scroll{padding:20px 18px 36px}}
 .toggle{width:42px;height:24px;border-color:var(--border)}.toggle .knob{top:3px;left:3px;background:#fff;box-shadow:none}.toggle.on{background:linear-gradient(135deg,var(--accent),#ffc857);border-color:transparent}.toggle.on .knob{left:3px;transform:translateX(18px);box-shadow:none}
+
+.presets .flagship-chip{grid-column:1/-1;font-weight:700;letter-spacing:.4px;border-color:rgba(255,138,61,.32);background:linear-gradient(135deg,rgba(255,138,61,.12),rgba(79,124,255,.10))}
+.presets .flagship-chip.active{border-color:#ff8a3d99;background:linear-gradient(135deg,rgba(255,138,61,.24),rgba(79,124,255,.16));color:#ffb37c;box-shadow:0 0 16px rgba(255,138,61,.16)}
+.tone-sculpt{margin-top:16px;padding-top:14px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:8px}
+.row.spaced.compact{margin-top:6px}
+.meter-value{font-family:var(--font-mono);font-size:9.5px;width:56px}

@@ -15,7 +15,7 @@ use serde_json::Value;
 use settings::Settings;
 use std::fs;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
@@ -34,7 +34,6 @@ pub struct AppState {
 // ---------------------------------------------------------------------------
 
 struct FileLogger(Mutex<Option<fs::File>>);
-static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl log::Log for FileLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -110,8 +109,8 @@ pub fn run() {
     init_logging();
     log::info!("Voice Studio starting");
 
-    // glue the processed stream to whatever virtual microphone backend exists
-    // (own driver preferred; VB-CABLE development fallback) — no user routing
+    // Glue the processed stream to whatever virtual microphone backend exists
+    // (own driver preferred; VB-CABLE development fallback).
     match virtual_mic::auto_route_target(&settings.virtual_output) {
         Some(new) => {
             settings.virtual_output = if new.is_empty() { None } else { Some(new) };
@@ -132,8 +131,17 @@ pub fn run() {
         .blend_permille
         .store(settings.noise_strength.min(100) * 10, Ordering::Relaxed);
     controls
+        .smart_gate
+        .store(settings.smart_gate, Ordering::Relaxed);
+    controls
         .studio_on
         .store(settings.studio_enhance, Ordering::Relaxed);
+    controls
+        .warmth_permille
+        .store(settings.warmth.min(100) * 10, Ordering::Relaxed);
+    controls
+        .air_permille
+        .store(settings.air_boost.min(100) * 10, Ordering::Relaxed);
     controls
         .monitor_on
         .store(settings.monitor_enabled, Ordering::Relaxed);
@@ -174,8 +182,11 @@ pub fn run() {
             set_virtual_output,
             set_mode,
             set_noise_strength,
+            set_smart_gate,
             set_studio,
             set_preset,
+            set_warmth,
+            set_air_boost,
             set_equalizer,
             set_monitor_enabled,
             set_monitor_volume,
@@ -245,6 +256,7 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<eye_tracker::EyeTracker>().stop();
+                app.state::<AppState>().engine.shutdown();
             }
         });
 }
@@ -262,8 +274,6 @@ fn event_pump(handle: AppHandle) {
         if devices_changed {
             log::info!("device list changed");
             let _ = handle.emit("devices-changed", Engine::list_devices());
-            // keep the virtual microphone routing glued to whatever backend
-            // is available (own driver preferred, VB-CABLE fallback)
             auto_route_apply(&state);
         }
         std::thread::sleep(Duration::from_millis(33));
@@ -317,10 +327,20 @@ fn persist(state: &AppState) {
 }
 
 #[tauri::command]
-fn set_input_device(state: State<AppState>, name: Option<String>) {
+fn set_input_device(state: State<AppState>, name: Option<String>) -> Result<(), String> {
+    if let Some(ref n) = name {
+        let low = n.to_lowercase();
+        if low.contains("cable output")
+            || low.contains("voice studio microphone")
+            || low.contains("voice studio (output)")
+        {
+            return Err("Cannot select Voice Studio's own virtual microphone as its physical input (feedback loop).".into());
+        }
+    }
     state.settings.lock().unwrap().input_device = name;
     persist(&state);
     sync_selection(&state);
+    Ok(())
 }
 
 #[tauri::command]
@@ -361,6 +381,17 @@ fn set_noise_strength(state: State<AppState>, value: u32) {
 }
 
 #[tauri::command]
+fn set_smart_gate(state: State<AppState>, on: bool) {
+    state
+        .engine
+        .controls
+        .smart_gate
+        .store(on, Ordering::Relaxed);
+    state.settings.lock().unwrap().smart_gate = on;
+    persist(&state);
+}
+
+#[tauri::command]
 fn set_studio(state: State<AppState>, on: bool) {
     state.engine.controls.studio_on.store(on, Ordering::Relaxed);
     state.settings.lock().unwrap().studio_enhance = on;
@@ -369,24 +400,37 @@ fn set_studio(state: State<AppState>, on: bool) {
 
 #[tauri::command]
 fn set_preset(state: State<AppState>, name: String) -> Result<(), String> {
-    if ![
-        "natural",
-        "studio",
-        "gaming",
-        "broadcast",
-        "podcast",
-        "warm",
-        "clarity",
-        "meeting",
-    ]
-    .contains(&name.as_str())
-    {
+    if !dsp::PRESET_NAMES.contains(&name.as_str()) {
         return Err("Unknown voice preset".into());
     }
     state.engine.set_preset_params(dsp::preset(&name));
     state.settings.lock().unwrap().preset = name;
     persist(&state);
     Ok(())
+}
+
+#[tauri::command]
+fn set_warmth(state: State<AppState>, value: u32) {
+    let v = value.min(100);
+    state
+        .engine
+        .controls
+        .warmth_permille
+        .store(v * 10, Ordering::Relaxed);
+    state.settings.lock().unwrap().warmth = v;
+    persist(&state);
+}
+
+#[tauri::command]
+fn set_air_boost(state: State<AppState>, value: u32) {
+    let v = value.min(100);
+    state
+        .engine
+        .controls
+        .air_permille
+        .store(v * 10, Ordering::Relaxed);
+    state.settings.lock().unwrap().air_boost = v;
+    persist(&state);
 }
 
 #[tauri::command]
@@ -445,8 +489,10 @@ fn set_setting(state: State<AppState>, key: String, value: Value) {
             }
             "quality" => {
                 if let Some(q) = value.as_str() {
-                    s.quality = q.to_string();
-                    restart = true;
+                    if ["ultra", "low", "balanced", "safe"].contains(&q) {
+                        s.quality = q.to_string();
+                        restart = true;
+                    }
                 }
             }
             _ => {}
@@ -531,7 +577,7 @@ fn virtual_mic_status(state: State<AppState>) -> VirtualMicStatus {
         ),
         virtual_mic::Backend::VbCable if routed => (
             "ready",
-            "Ready — temporary development virtual microphone in use.".to_string(),
+            "Ready — virtual microphone routed and active.".to_string(),
         ),
         virtual_mic::Backend::VbCable => (
             "setup-required",
@@ -539,11 +585,11 @@ fn virtual_mic_status(state: State<AppState>) -> VirtualMicStatus {
         ),
         virtual_mic::Backend::None if installing => (
             "installing",
-            "Installing the temporary virtual microphone…".to_string(),
+            "Installing the virtual microphone…".to_string(),
         ),
         virtual_mic::Backend::None => (
             "setup-required",
-            "Setup required — one click installs the temporary virtual microphone.".to_string(),
+            "Setup required — one click installs the virtual microphone.".to_string(),
         ),
     };
     VirtualMicStatus {
@@ -581,8 +627,8 @@ fn vm_emit(app: &AppHandle, stage: &str, message: &str) {
 }
 
 /// Fully automated VB-CABLE bring-up: reuse a local driver pack when present,
-/// otherwise download it; run the vendor installer elevated (the single
-/// Windows-permission gate); wait for the endpoints; auto-route and remember.
+/// otherwise download it; run the vendor installer elevated; wait for endpoints;
+/// auto-route and remember.
 fn run_vbcable_setup(app: AppHandle) {
     virtual_mic::set_install_state(1);
     let finish = |app: &AppHandle, msg: &str| {
@@ -593,20 +639,19 @@ fn run_vbcable_setup(app: AppHandle) {
     if virtual_mic::detect().backend == virtual_mic::Backend::VbCable {
         auto_route_apply(&app.state::<AppState>());
         let _ = app.emit("devices-changed", Engine::list_devices());
-        finish(&app, "Ready — temporary virtual microphone connected.");
+        finish(&app, "Ready — virtual microphone connected.");
         return;
     }
 
-    // prefer a driver pack already on disk (dev machine) over downloading
-    let mut candidates = vec![std::env::temp_dir().join("vbcable")];
-    candidates.push(std::env::temp_dir().join("aivs-vmcable"));
-    let mut zip: Option<std::path::PathBuf> = None;
+    let candidates = [
+        std::env::temp_dir().join("vbcable"),
+        std::env::temp_dir().join("aivs-vmcable"),
+    ];
     let mut setup_exe: Option<std::path::PathBuf> = None;
     for dir in &candidates {
         let exe = dir.join("VBCABLE_Setup_x64.exe");
         if exe.exists() {
             setup_exe = Some(exe);
-            zip = Some(dir.join("vbcable.zip"));
             break;
         }
     }
@@ -615,7 +660,7 @@ fn run_vbcable_setup(app: AppHandle) {
         vm_emit(
             &app,
             "download",
-            "Downloading the temporary virtual microphone driver…",
+            "Downloading the virtual microphone driver…",
         );
         let zip_path = std::env::temp_dir().join("aivs-vmcable.zip");
         let _ = std::fs::remove_file(&zip_path);
@@ -644,9 +689,7 @@ fn run_vbcable_setup(app: AppHandle) {
             return;
         }
         setup_exe = Some(dir.join("VBCABLE_Setup_x64.exe"));
-        zip = Some(dir.join("vbcable.zip"));
     }
-    let _ = zip;
 
     let setup = setup_exe.unwrap();
     if !setup.exists() {
@@ -680,7 +723,7 @@ fn run_vbcable_setup(app: AppHandle) {
         if virtual_mic::detect().backend == virtual_mic::Backend::VbCable {
             auto_route_apply(&app.state::<AppState>());
             let _ = app.emit("devices-changed", Engine::list_devices());
-            finish(&app, "Ready — temporary virtual microphone connected.");
+            finish(&app, "Ready — virtual microphone connected.");
             return;
         }
     }

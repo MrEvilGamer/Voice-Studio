@@ -1,13 +1,13 @@
 [package]
 name = "voice-studio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Real-time AI microphone enhancement studio"
 edition = "2021"
 rust-version = "1.77"
 
 [lib]
 name = "voice_studio"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 cc = "1"

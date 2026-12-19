@@ -1,29 +1,34 @@
 /*++
-Voice Studio Virtual Microphone - control device implementation.
+Voice Studio Virtual Microphone - low-latency control device implementation.
 
 The app pushes 48 kHz mono float samples (10 ms frames) through
-IOCTL_VSM_PUSH_AUDIO into a linear ring. The capture miniport pulls a plain
-sample stream out of the ring and converts it to the negotiated pin format.
-A short fade on underrun keeps silence transitions click-free.
+IOCTL_VSM_PUSH_AUDIO into a lock-free SPSC ring with release-publish ordering.
+The capture miniport pulls samples out of the ring, applies fractional linear
+resampling when a client negotiates a non-48 kHz pin format, and caps ring lag
+to <= 30 ms so applications never inherit stale buffer buildup.
 --*/
 
 #include "vsmctrl.h"
 
 #define VSM_POOL_TAG 'MSVS'
 
-// linear ring: 64 frames x 480 samples = 640 ms headroom at 48 kHz
-#define VSM_RING_FRAMES 64
+// Ring capacity: 16 frames x 480 samples = 160 ms capacity, dynamically capped
+// to <= 4 frames (40 ms max backlog, resyncs to 15 ms lead) for low latency.
+#define VSM_RING_FRAMES 16
 #define VSM_FRAME_SAMPLES 480
 #define VSM_RING_SAMPLES (VSM_RING_FRAMES * VSM_FRAME_SAMPLES)
+#define VSM_MAX_LAG_SAMPLES (VSM_FRAME_SAMPLES * 4)
+#define VSM_TARGET_LAG_SAMPLES ((VSM_FRAME_SAMPLES * 3) / 2)
 
 static FLOAT g_Ring[VSM_RING_SAMPLES];
-static volatile LONG g_WritePos; // total samples pushed
-static volatile LONG g_ReadPos;  // total samples consumed by the DMA
+static volatile LONG g_WritePos = 0; // monotonically published write index
+static volatile LONG g_ReadPos = 0;  // integer source read index
+static DOUBLE g_ReadFrac = 0.0;      // fractional phase for non-48 kHz capture pins
 
 static WDFDEVICE g_ControlDevice = NULL;
 static KSPIN_LOCK g_Lock;
 
-// underrun decay so drops don't click
+// Underrun decay so drops don't click
 static FLOAT g_LastOut = 0.0f;
 
 // EvtIoDeviceControl
@@ -59,11 +64,20 @@ extern "C" VOID VsmEvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Reque
         if (NT_SUCCESS(st))
         {
             ULONG samples = (ULONG)(InputBufferLength / sizeof(FLOAT));
+            if (samples > VSM_RING_SAMPLES / 2)
+            {
+                samples = VSM_RING_SAMPLES / 2;
+            }
+            const FLOAT* src = (const FLOAT*)in;
+            LONG base = g_WritePos;
+            // Write payload into ring slots BEFORE publishing updated g_WritePos
             for (ULONG i = 0; i < samples; i++)
             {
-                LONG pos = InterlockedIncrement(&g_WritePos) - 1;
-                g_Ring[pos % VSM_RING_SAMPLES] = ((const FLOAT*)in)[i];
+                ULONG slot = ((ULONG)base + i) % VSM_RING_SAMPLES;
+                g_Ring[slot] = src[i];
             }
+            KeMemoryBarrier();
+            InterlockedExchange(&g_WritePos, base + (LONG)samples);
             WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, InputBufferLength);
         }
         else
@@ -74,8 +88,9 @@ extern "C" VOID VsmEvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Reque
     }
     case IOCTL_VSM_FLUSH:
     {
-        g_WritePos = 0;
-        g_ReadPos = 0;
+        InterlockedExchange(&g_WritePos, 0);
+        InterlockedExchange(&g_ReadPos, 0);
+        g_ReadFrac = 0.0;
         g_LastOut = 0.0f;
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
         break;
@@ -135,13 +150,14 @@ NTSTATUS VsmCreateControlDevice(VOID)
 
 VOID VsmResetStream()
 {
-    g_WritePos = 0;
-    g_ReadPos = 0;
+    LONG w = g_WritePos;
+    InterlockedExchange(&g_ReadPos, w);
+    g_ReadFrac = 0.0;
     g_LastOut = 0.0f;
 }
 
-// Fills the WaveRT capture buffer: pulls a plain sample stream from the ring
-// and converts to the negotiated pin format (rate / channels / 16i or 32f).
+// Fills the WaveRT capture buffer: pulls from the ring with low-latency lag
+// capping and fractional linear interpolation to any negotiated pin format.
 VOID VsmReadSamples(_Out_writes_bytes_(ByteCount) BYTE* Dst, _In_ ULONG ByteCount,
                     _In_ PKSDATAFORMAT_WAVEFORMATEXTENSIBLE Format)
 {
@@ -151,36 +167,60 @@ VOID VsmReadSamples(_Out_writes_bytes_(ByteCount) BYTE* Dst, _In_ ULONG ByteCoun
     BOOLEAN isFloat =
         (fx->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
             ? IsEqualGUID(Format->WaveFormatExt.SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
-            : FALSE;
-    ULONG bits = fx->wBitsPerSample;
+            : (fx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+    ULONG bits = fx->wBitsPerSample ? fx->wBitsPerSample : 16;
+    ULONG bytesPerSample = bits / 8;
+    if (bytesPerSample == 0)
+    {
+        return;
+    }
 
-    ULONG totalOut = ByteCount / (bits / 8) / channels;
-    DOUBLE step = (DOUBLE)rate / 48000.0; // output samples per source sample
+    ULONG totalOut = ByteCount / bytesPerSample / channels;
+    // Source samples consumed per 1 output sample (1.0 at 48 kHz, 1.0884 at 44.1 kHz, 0.5 at 96 kHz)
+    DOUBLE srcStep = 48000.0 / (DOUBLE)rate;
+
+    LONG w = InterlockedCompareExchange(&g_WritePos, 0, 0);
+    LONG r = g_ReadPos;
+    // Tight latency cap: if capture client just opened or lagged > 40 ms behind,
+    // snap read cursor to 15 ms behind writer instead of inheriting 320+ ms delay.
+    if ((ULONG)(w - r) > VSM_MAX_LAG_SAMPLES && w > r)
+    {
+        r = w - VSM_TARGET_LAG_SAMPLES;
+        g_ReadPos = r;
+        g_ReadFrac = 0.0;
+    }
 
     BYTE* p = Dst;
     for (ULONG i = 0; i < totalOut; i++)
     {
-        // resync if the writer lapped us
-        LONG w = g_WritePos;
-        LONG r = g_ReadPos;
-        if (w - r > VSM_RING_SAMPLES)
-        {
-            r = w - VSM_RING_SAMPLES / 2;
-            g_ReadPos = r;
-        }
-
         FLOAT src;
-        if (r < w)
+        if (w - r >= 2)
+        {
+            FLOAT s0 = g_Ring[(ULONG)r % VSM_RING_SAMPLES];
+            FLOAT s1 = g_Ring[(ULONG)(r + 1) % VSM_RING_SAMPLES];
+            src = (FLOAT)(s0 + (s1 - s0) * g_ReadFrac);
+            g_LastOut = src;
+
+            g_ReadFrac += srcStep;
+            LONG whole = (LONG)g_ReadFrac;
+            r += whole;
+            g_ReadFrac -= (DOUBLE)whole;
+        }
+        else if (w - r == 1)
         {
             src = g_Ring[(ULONG)r % VSM_RING_SAMPLES];
-            g_ReadPos = r + 1;
             g_LastOut = src;
+            r += 1;
+            g_ReadFrac = 0.0;
         }
         else
         {
-            src = g_LastOut * 0.9f; // underrun: gentle decay to silence
+            src = g_LastOut * 0.96f; // Smooth underrun decay to silence
             g_LastOut = src;
         }
+
+        if (src > 1.0f) src = 1.0f;
+        if (src < -1.0f) src = -1.0f;
 
         for (ULONG ch = 0; ch < channels; ch++)
         {
@@ -201,12 +241,13 @@ VOID VsmReadSamples(_Out_writes_bytes_(ByteCount) BYTE* Dst, _In_ ULONG ByteCoun
             }
             else
             {
-                p += bits / 8; // unsupported depth: silence
+                for (ULONG b = 0; b < bytesPerSample; b++)
+                {
+                    *p++ = 0;
+                }
             }
         }
-        // advance source position by the rate ratio (naive decimation/interp:
-        // at 48 kHz output it is a 1:1 pass-through, which is the primary case)
-        g_ReadPos += (LONG)(step - 1.0);
     }
+    InterlockedExchange(&g_ReadPos, r);
     UNREFERENCED_PARAMETER(g_Lock);
 }

@@ -1,8 +1,7 @@
 //! Headless verification helpers: live microphone capture to WAV, and a
-//! minimal WAV writer. Used by the automated pipeline checks — not part of
-//! the UI application.
+//! minimal WAV writer. Used by the automated pipeline checks.
 
-use crate::ai::Denoiser;
+use crate::ai::VoiceIsolator;
 use crate::dsp::{preset, Agc, StudioChain};
 use crate::engine::{make_resampler, TARGET_RATE};
 use rubato::Resampler;
@@ -45,7 +44,7 @@ pub fn rms_db(buf: &[f32]) -> f32 {
 }
 
 /// Captures `seconds` of live microphone audio and writes:
-///   <stem>_raw.wav  (raw capture) and <stem>_enhanced.wav (full pipeline)
+///   <stem>.raw.wav  (raw capture) and <stem>.enhanced.wav (full pipeline)
 /// Returns a short stats line. Fails cleanly when no input device exists.
 pub fn capture_to_wav(
     device: Option<&str>,
@@ -108,13 +107,13 @@ pub fn capture_to_wav(
     }
     drop(stream);
 
-    // resample to 48k if needed
+    // Resample to 48 kHz if needed
     let mut at48: Vec<f32> = Vec::with_capacity(raw.len());
     if rate == TARGET_RATE {
         at48 = raw.clone();
-    } else if let Some((mut r, chunk_in, _co)) = make_resampler(rate, TARGET_RATE, rate / 100) {
+    } else if let Some((mut r, chunk_in, max_out)) = make_resampler(rate, TARGET_RATE, rate / 100) {
         let mut inb = vec![vec![0.0f32; chunk_in]];
-        let mut outb = vec![vec![0.0f32; r.output_frames_max()]];
+        let mut outb = vec![vec![0.0f32; max_out]];
         let mut src = &raw[..];
         while src.len() >= chunk_in {
             inb[0].copy_from_slice(&src[..chunk_in]);
@@ -124,26 +123,31 @@ pub fn capture_to_wav(
             src = &src[chunk_in..];
         }
     } else {
-        at48 = raw.clone(); // fall back: same-rate assumption
+        at48 = raw.clone();
     }
 
+    if let Some(parent) = stem.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     write_wav_i16(&stem.with_extension("raw.wav"), &at48, TARGET_RATE as u32)
         .map_err(|e| e.to_string())?;
 
-    // run the full pipeline offline over the captured audio
-    let mut chain = StudioChain::new(TARGET_RATE as f32, preset("studio"));
+    // Run the full hybrid VoiceIsolator -> speech-gated AGC -> flagship StudioChain pipeline
+    let mut chain = StudioChain::new(TARGET_RATE as f32, preset("flagship"));
     let mut agc = Agc::new(chain.params().agc_target_db, enhanced);
-    let mut denoiser = Denoiser::new().ok();
+    let mut isolator = VoiceIsolator::new().ok();
     let mut out: Vec<f32> = Vec::with_capacity(at48.len());
     let mut buf = vec![0.0f32; 480];
     let mut i = 0;
     while i + 480 <= at48.len() {
         buf.copy_from_slice(&at48[i..i + 480]);
         if enhanced {
-            agc.process(&mut buf);
-            if let Some(d) = denoiser.as_mut() {
-                let _ = d.process(&mut buf);
-            }
+            let vad = if let Some(iso) = isolator.as_mut() {
+                iso.process(&mut buf, 0.90, true).vad
+            } else {
+                1.0
+            };
+            agc.process_with_vad(&mut buf, vad);
             chain.process(&mut buf);
         }
         out.extend_from_slice(&buf);

@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { DeviceLists, Settings, UiState } from "./types";
+import type { DeviceLists, EqConfig, UiState } from "./types";
 
 export const api = {
-  setEqualizer: (target: string, config: import("./types").EqConfig) => invoke("set_equalizer", { target, config }),
+  setEqualizer: (target: string, config: EqConfig) => invoke("set_equalizer", { target, config }),
   getDevices: () => invoke<DeviceLists>("get_devices"),
   getUiState: () => invoke<UiState>("get_ui_state"),
 
@@ -12,8 +12,11 @@ export const api = {
 
   setMode: (enhanced: boolean) => invoke("set_mode", { enhanced }),
   setNoiseStrength: (value: number) => invoke("set_noise_strength", { value }),
+  setSmartGate: (on: boolean) => invoke("set_smart_gate", { on }),
   setStudio: (on: boolean) => invoke("set_studio", { on }),
   setPreset: (name: string) => invoke("set_preset", { name }),
+  setWarmth: (value: number) => invoke("set_warmth", { value }),
+  setAirBoost: (value: number) => invoke("set_air_boost", { value }),
   setMonitorEnabled: (on: boolean) => invoke("set_monitor_enabled", { on }),
   setMonitorVolume: (value: number) => invoke("set_monitor_volume", { value }),
   setAutoGain: (on: boolean) => invoke("set_auto_gain", { on }),

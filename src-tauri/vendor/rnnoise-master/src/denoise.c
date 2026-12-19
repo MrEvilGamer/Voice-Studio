@@ -149,7 +149,8 @@ static void compute_band_corr(float *bandE, const kiss_fft_cpx *X, const kiss_ff
 
 static void interp_band_gain(float *g, const float *bandE) {
   int i;
-  memset(g, 0, FREQ_SIZE);
+  int top_bin;
+  memset(g, 0, FREQ_SIZE * sizeof(*g));
   for (i=0;i<NB_BANDS-1;i++)
   {
     int j;
@@ -159,6 +160,13 @@ static void interp_band_gain(float *g, const float *bandE) {
       float frac = (float)j/band_size;
       g[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j] = (1-frac)*bandE[i] + frac*bandE[i+1];
     }
+  }
+  /* Smoothly taper bins above the 20 kHz top Bark band instead of leaving
+     unzeroed bytes or an abrupt 20 kHz brickwall discontinuity. */
+  top_bin = eband5ms[NB_BANDS-1]<<FRAME_SIZE_SHIFT;
+  for (i=top_bin;i<FREQ_SIZE;i++) {
+    float frac = (float)(i - top_bin) / (float)(FREQ_SIZE - top_bin);
+    g[i] = bandE[NB_BANDS-1] * (1.0f - frac);
   }
 }
 
