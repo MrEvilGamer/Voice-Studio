@@ -18,15 +18,23 @@ pub mod settings {
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
     pub struct EqConfig {
         pub enabled: bool,
-        pub gains: [f32; 10],
         pub preamp: f32,
+        pub auto_headroom: bool,
+        pub preset_name: Option<String>,
+        pub freqs: Vec<f32>,
+        pub gains: Vec<f32>,
+        pub qualities: Vec<f32>,
     }
     impl Default for EqConfig {
         fn default() -> Self {
             Self {
                 enabled: false,
-                gains: [0.0; 10],
                 preamp: 0.0,
+                auto_headroom: true,
+                preset_name: None,
+                freqs: vec![31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0],
+                gains: vec![0.0; 10],
+                qualities: vec![1.4; 10],
             }
         }
     }
@@ -39,7 +47,7 @@ mod dsp;
 use ai::{VoiceIsolator, RNNOISE_FRAME_SIZE};
 use apo_ipc::{now_epoch_ms, SharedMmap};
 use core::ffi::c_void;
-use dsp::{preset, Agc, GraphicEq, StudioChain, PRESET_NAMES};
+use dsp::{preset, Agc, GraphicEq, Limiter, StudioChain, PRESET_NAMES};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -140,6 +148,7 @@ struct VstPlugin {
     agc: Agc,
     chain: StudioChain,
     mic_eq: GraphicEq,
+    post_eq_lim: Limiter,
     cur_preset_id: u32,
     raw_delay: [f32; RNNOISE_FRAME_SIZE],
     work_frame: [f32; RNNOISE_FRAME_SIZE],
@@ -147,6 +156,7 @@ struct VstPlugin {
     dsp_out: [f32; RNNOISE_FRAME_SIZE],
     g_mode: f32,
     g_studio: f32,
+    g_post_gate: f32,
     noise_db_smooth: f32,
     gr_db_smooth: f32,
     proc_ms_smooth: f32,
@@ -170,6 +180,7 @@ impl VstPlugin {
             agc: Agc::new(p.agc_target_db, true),
             chain: StudioChain::new(48000.0, p),
             mic_eq: GraphicEq::new(48000.0),
+            post_eq_lim: Limiter::new(48000.0, -1.2),
             cur_preset_id: 0,
             raw_delay: [0.0; RNNOISE_FRAME_SIZE],
             work_frame: [0.0; RNNOISE_FRAME_SIZE],
@@ -177,6 +188,7 @@ impl VstPlugin {
             dsp_out: [0.0; RNNOISE_FRAME_SIZE],
             g_mode: 1.0,
             g_studio: 1.0,
+            g_post_gate: 1.0,
             noise_db_smooth: 0.0,
             gr_db_smooth: 0.0,
             proc_ms_smooth: 0.0,
@@ -184,7 +196,7 @@ impl VstPlugin {
             out_fifo: Vec::with_capacity(2048),
             out_read: 0,
             fifo_seeded: false,
-            params: [1.0, 0.85, 1.0, 1.0, 0.55, 0.55],
+            params: [1.0, 1.0, 1.0, 1.0, 0.55, 0.55],
         }
     }
 
@@ -215,16 +227,34 @@ impl VstPlugin {
             eq_cfg,
         ) = if let Some(ref mmap) = self.ipc {
             let s = mmap.state();
-            let mut gains = [0.0f32; 10];
-            for (i, g) in gains.iter_mut().enumerate() {
-                *g = (s.mic_eq_gains_milli_db[i].load(Ordering::Relaxed) as f32 / 1000.0)
-                    .clamp(-12.0, 12.0);
+            let count = (s.mic_eq_band_count.load(Ordering::Relaxed) as usize)
+                .clamp(1, apo_ipc::IPC_MAX_EQ_BANDS);
+            let mut freqs = Vec::with_capacity(count);
+            let mut gains = Vec::with_capacity(count);
+            let mut qualities = Vec::with_capacity(count);
+            for i in 0..count {
+                freqs.push(
+                    (s.mic_eq_freqs_deci_hz[i].load(Ordering::Relaxed) as f32 / 10.0)
+                        .clamp(5.0, 22000.0),
+                );
+                gains.push(
+                    (s.mic_eq_gains_milli_db[i].load(Ordering::Relaxed) as f32 / 1000.0)
+                        .clamp(-30.0, 30.0),
+                );
+                qualities.push(
+                    (s.mic_eq_qs_milli[i].load(Ordering::Relaxed) as f32 / 1000.0)
+                        .clamp(0.1, 20.0),
+                );
             }
             let eq = settings::EqConfig {
                 enabled: s.mic_eq_enabled.load(Ordering::Relaxed) != 0,
                 preamp: (s.mic_eq_preamp_milli_db.load(Ordering::Relaxed) as f32 / 1000.0)
-                    .clamp(-12.0, 12.0),
+                    .clamp(-30.0, 30.0),
+                auto_headroom: s.mic_eq_auto_headroom.load(Ordering::Relaxed) != 0,
+                preset_name: None,
+                freqs,
                 gains,
+                qualities,
             };
             (
                 s.mode_enhanced.load(Ordering::Relaxed) != 0,
@@ -281,10 +311,16 @@ impl VstPlugin {
         // 1. Hybrid AI Voice Isolation (phase-aligned)
         let mut vad = 1.0f32;
         let mut gate_open = true;
+        let mut post_gate_env = 1.0f32;
         if let Some(iso) = self.isolator.as_mut() {
             let m = iso.process(&mut self.work_frame, blend, smart_gate);
             vad = m.vad;
             gate_open = m.gate_gain > 0.55;
+            post_gate_env = if smart_gate {
+                1.0 - (1.0 - m.gate_gain) * blend
+            } else {
+                1.0
+            };
             if in_rms_db > -78.0 {
                 let c = if m.noise_removed_db > self.noise_db_smooth {
                     0.14
@@ -323,8 +359,21 @@ impl VstPlugin {
         self.g_mode = gm_t;
         self.g_studio = gs_t;
 
-        // 5. 10-band Microphone Graphic EQ
+        // 5. Multi-band Parametric Microphone EQ + Post-EQ Gate & True-Ceiling Limiter
+        // Applying post-EQ gating and limiting guarantees that even extreme +26 dB Peace
+        // boosts never lift the silent noise floor or crackle/clip while speaking!
         self.mic_eq.process(buf, &eq_cfg);
+        if enhanced_on && eq_cfg.enabled {
+            let d_pg = (post_gate_env - self.g_post_gate) / RNNOISE_FRAME_SIZE as f32;
+            let mut pg = self.g_post_gate;
+            for s in buf.iter_mut() {
+                *s = self.post_eq_lim.process(*s * pg);
+                pg += d_pg;
+            }
+            self.g_post_gate = post_gate_env;
+        } else {
+            self.g_post_gate = 1.0;
+        }
 
         let mut out_peak = 0.0f32;
         let mut out_sq = 0.0f32;

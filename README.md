@@ -55,7 +55,7 @@ Built with **Tauri 2 + React/TypeScript** (UI) and **Rust** (MMCSS `"Pro Audio"`
 ## Presets & Equalizers
 
 - **9 Vocal Presets**: `10K Studio` (Flagship), `Studio`, `Broadcast`, `Podcast`, `Gaming`, `Clarity`, `Warm`, `Natural`, `Meeting`, plus real-time **Analog Warmth** and **Condenser Air** sculpting.
-- **Dual 10-Band Graphic Equalizers**: Independent Microphone and Speaker/Headphone EQs (`31 Hz – 16 kHz`) with automatic boost headroom reservation, preamp, presets (`Flat`, `10K Studio`, `Warm`, `Clarity`, `Vocal`, `Bass`, `Gaming`, `Podcast`), and validated JSON import/export.
+- **Dual 13–31 Band Peace-Compatible Parametric Equalizers**: Independent Microphone and Speaker/Headphone parametric EQs (`5 Hz – 22 kHz`, `±30 dB` gain & preamp, per-band `Quality Q`, `+ / − Band` up to 31 bands, `Flatten`, `Expand`, `Compress`, `Apply to Mic & Speaker`, optional `Auto Headroom`, native `.peace` preset auto-discovery from Equalizer APO's `config\` folder, and `.peace`/`.json` import & export).
 
 ## Eye Tracking
 

@@ -244,6 +244,8 @@ pub fn run() {
             eye_tracker::eye_tracker_stop,
             get_ui_state,
             get_apo_status,
+            get_peace_presets,
+            import_peace_preset,
             set_apo_config,
             open_apo_device_selector,
             set_input_device,
@@ -435,6 +437,17 @@ fn get_ui_state(state: State<AppState>) -> UiState {
 fn get_apo_status(state: State<AppState>) -> ApoStatus {
     let devices = Engine::list_devices();
     compute_apo_status(&state, &devices)
+}
+
+#[tauri::command]
+fn get_peace_presets() -> Vec<apo::PeacePreset> {
+    apo::list_peace_presets()
+}
+
+#[tauri::command]
+fn import_peace_preset(name: String, content: String) -> Result<settings::EqConfig, String> {
+    apo::parse_peace_ini(&name, &content)
+        .ok_or_else(|| "Could not parse .peace file — missing [Frequencies] section.".into())
 }
 
 #[tauri::command]
@@ -909,20 +922,35 @@ fn run_vbcable_setup(app: AppHandle) {
 fn set_equalizer(
     state: State<AppState>,
     target: String,
-    config: settings::EqConfig,
+    mut config: settings::EqConfig,
 ) -> Result<(), String> {
     if target != "mic" && target != "speaker" {
         return Err("Unknown equalizer".into());
     }
+    if config.gains.is_empty() || config.gains.len() > settings::MAX_EQ_BANDS {
+        return Err(format!(
+            "Equalizer must have between 1 and {} bands",
+            settings::MAX_EQ_BANDS
+        ));
+    }
     if !config.preamp.is_finite()
-        || config.preamp.abs() > 12.0
+        || config.preamp.abs() > 30.0
         || config
             .gains
             .iter()
-            .any(|g| !g.is_finite() || g.abs() > 12.0)
+            .any(|g| !g.is_finite() || g.abs() > 30.0)
+        || config
+            .freqs
+            .iter()
+            .any(|f| !f.is_finite() || !(5.0..=22000.0).contains(f))
+        || config
+            .qualities
+            .iter()
+            .any(|q| !q.is_finite() || !(0.1..=20.0).contains(q))
     {
-        return Err("EQ gains must be between -12 and +12 dB".into());
+        return Err("EQ values out of range (Gain/Preamp: ±30 dB, Freq: 5–22000 Hz, Q: 0.1–20)".into());
     }
+    config.normalize();
     let write_apo_files = target == "speaker";
     {
         let mut s = state.settings.lock().unwrap();
@@ -934,8 +962,6 @@ fn set_equalizer(
         *state.engine.equalizers.lock().unwrap() = (s.mic_eq.clone(), s.speaker_eq.clone());
     }
     persist(&state);
-    // Mic EQ updates in nanoseconds via SharedMmap (`persist` -> `sync_live_params`),
-    // while Speaker EQ updates Equalizer APO's `Stage: pre-mix` biquads live!
     let _ = sync_apo_state(&state, write_apo_files);
     Ok(())
 }

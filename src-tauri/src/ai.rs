@@ -144,6 +144,22 @@ impl PreHpf {
         }
     }
 
+    fn butterworth_lowpass(fs: f32, fc: f32) -> Self {
+        let w = 2.0 * std::f64::consts::PI * (fc as f64) / (fs as f64);
+        let (s, c) = (w.sin(), w.cos());
+        let alpha = s / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (((1.0 - c) * 0.5) / a0) as f32,
+            b1: ((1.0 - c) / a0) as f32,
+            b2: (((1.0 - c) * 0.5) / a0) as f32,
+            a1: ((-2.0 * c) / a0) as f32,
+            a2: ((1.0 - alpha) / a0) as f32,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     #[inline(always)]
     fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
@@ -162,13 +178,17 @@ impl PreHpf {
 pub struct VoiceIsolator {
     denoiser: Denoiser,
     pre_hpf: PreHpf,
+    ultrasonic_lpf: PreHpf,
     delay_line: Vec<f32>,
     // De-clicker state
     prev_in: f32,
     bg_slew: f32,
     last_vad: f32,
-    // Post-RNNoise residual noise-floor estimator & smart expander
+    // Post-RNNoise residual noise-floor estimator, active-speech de-hisser & smart expander
     residual_floor_sq: f32,
+    hf_static_floor_sq: f32,
+    dehiss_lp_state: f32,
+    dehiss_gain_smooth: f32,
     hf_prev: f32,
     hold_samples: usize,
     gate_gain: f32,
@@ -182,11 +202,15 @@ impl VoiceIsolator {
         Ok(Self {
             denoiser,
             pre_hpf: PreHpf::butterworth_45hz(48000.0),
+            ultrasonic_lpf: PreHpf::butterworth_lowpass(48000.0, 16500.0),
             delay_line: vec![0.0; n],
             prev_in: 0.0,
             bg_slew: 0.002,
             last_vad: 0.0,
             residual_floor_sq: 1e-7,
+            hf_static_floor_sq: 1e-8,
+            dehiss_lp_state: 0.0,
+            dehiss_gain_smooth: 1.0,
             hf_prev: 0.0,
             hold_samples: 0,
             gate_gain: 1.0,
@@ -261,33 +285,46 @@ impl VoiceIsolator {
         // 3. Neural spectral noise suppression (RNNoise).
         let raw_vad = self.denoiser.process(frame);
 
-        // 4. Consonant-safe speech detector + residual noise-floor tracker.
-        // Unvoiced consonants ('s', 'f', 't', 'h') have strong high-frequency
-        // energy before pitched vocal cords engage; detect them so the gate opens
-        // immediately on the very first sample of a word.
+        // 4. Consonant-safe speech detector + residual & high-band static floor trackers.
+        let split_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 4600.0 / 48000.0).exp();
         let mut frame_sq = 0.0f32;
         let mut hf_sq = 0.0f32;
+        let mut probe_lp = self.dehiss_lp_state;
+        let mut band_hi_sq = 0.0f32;
         for &s in frame.iter() {
             frame_sq += s * s;
             let d = s - self.hf_prev;
             self.hf_prev = s;
             hf_sq += d * d;
+            probe_lp += split_alpha * (s - probe_lp);
+            let hi = s - probe_lp;
+            band_hi_sq += hi * hi;
         }
         frame_sq /= n as f32;
         hf_sq /= n as f32;
+        band_hi_sq /= n as f32;
 
-        // Update post-RNNoise residual noise floor during confirmed non-speech.
-        if raw_vad < 0.16 {
+        // Update post-RNNoise broadband & >4.6 kHz static hiss floors during non-speech.
+        if raw_vad < 0.18 {
             let alpha = if frame_sq < self.residual_floor_sq {
                 0.15
             } else {
-                0.015
+                0.02
             };
             self.residual_floor_sq += alpha * (frame_sq - self.residual_floor_sq);
             self.residual_floor_sq = self.residual_floor_sq.clamp(1e-10, 1e-2);
+
+            let alpha_hf = if band_hi_sq < self.hf_static_floor_sq {
+                0.18
+            } else {
+                0.03
+            };
+            self.hf_static_floor_sq += alpha_hf * (band_hi_sq - self.hf_static_floor_sq);
+            self.hf_static_floor_sq = self.hf_static_floor_sq.clamp(1e-11, 5e-3);
         }
 
         let snr_post = frame_sq / (self.residual_floor_sq + 1e-10);
+        let hf_snr = band_hi_sq / (self.hf_static_floor_sq + 1e-11);
         let hf_speech_boost = if hf_sq > self.residual_floor_sq * 5.0 && snr_post > 6.0 {
             ((snr_post - 6.0) / 18.0).clamp(0.0, 0.55)
         } else {
@@ -296,27 +333,43 @@ impl VoiceIsolator {
         let speech_prob = raw_vad.max(hf_speech_boost).clamp(0.0, 1.0);
         self.last_vad = 0.65 * raw_vad + 0.35 * self.last_vad;
 
-        // 5. Post-neural Wiener residual polish: removes faint stationary hiss
-        // left behind by single-pass RNNoise without dulling active speech.
-        let over_sub = 0.85 * strength;
-        let wiener_target = if speech_prob > 0.65 {
+        // 5A. Broadband post-neural Wiener residual polish
+        let over_sub = 0.95 * strength;
+        let wiener_target = if speech_prob > 0.72 {
             1.0
         } else {
-            let w = (snr_post / (snr_post + over_sub * 2.2)).sqrt();
-            let min_wiener = 1.0 - 0.65 * strength;
+            let w = (snr_post / (snr_post + over_sub * 2.6)).sqrt();
+            let min_wiener = 1.0 - 0.75 * strength;
             (w + speech_prob * (1.0 - w)).clamp(min_wiener, 1.0)
+        };
+
+        // 5B. Continuous Active-Speech High-Band (>4.6 kHz) De-Static Filter:
+        // Strips USB mic preamp white-noise static riding *underneath* voiced vowels
+        // (preventing Air / High-Boost EQ from amplifying static while speaking!),
+        // while opening instantly to 1.0 on genuine sibilants ('s', 'sh', 't', 'k').
+        let dehiss_target = if strength <= 0.05 {
+            1.0
+        } else {
+            let w_hi = (hf_snr / (hf_snr + 5.5 * strength)).sqrt();
+            let floor_hi = (1.0 - 0.88 * strength).max(0.08);
+            w_hi.clamp(floor_hi, 1.0)
+        };
+        let dehiss_c = if dehiss_target > self.dehiss_gain_smooth {
+            1.0 - (-1.0f32 / (0.0006 * 48000.0)).exp() // 0.6 ms instant sibilant open
+        } else {
+            1.0 - (-1.0f32 / (0.008 * 48000.0)).exp() // 8 ms smooth static clamp
         };
 
         // 6. Smart VAD soft-knee downward expander (zero-chatter hold + smooth release).
         let hold_reset = 7200usize; // 150 ms @ 48 kHz keeps natural syllable pauses untouched
         let min_gate = if smart_gate {
-            // Up to -26 dB additional inter-word silence floor at 100% strength
-            10.0f32.powf((-26.0 * strength) / 20.0)
+            // Up to -34 dB additional inter-word silence floor at 100% strength
+            10.0f32.powf((-34.0 * strength) / 20.0)
         } else {
             1.0
         };
-        let attack_c = 1.0 - (-1.0f32 / (0.0012 * 48000.0)).exp(); // 1.2 ms fast open
-        let release_c = 1.0 - (-1.0f32 / (0.095 * 48000.0)).exp(); // 95 ms velvet close
+        let attack_c = 1.0 - (-1.0f32 / (0.0012 * 48000.0)).exp();
+        let release_c = 1.0 - (-1.0f32 / (0.085 * 48000.0)).exp();
         let wiener_c = 1.0 - (-1.0f32 / (0.006 * 48000.0)).exp();
 
         let speech_open = speech_prob >= 0.34;
@@ -334,7 +387,6 @@ impl VoiceIsolator {
                 }
                 1.0
             } else {
-                // Soft interpolation when VAD is between 0.08 and 0.34
                 let t = ((speech_prob - 0.08) / 0.26).clamp(0.0, 1.0);
                 min_gate + (1.0 - min_gate) * (t * t)
             };
@@ -346,10 +398,22 @@ impl VoiceIsolator {
             };
             self.gate_gain += gc * (target_gate - self.gate_gain);
             self.post_gain_smooth += wiener_c * (wiener_target - self.post_gain_smooth);
+            self.dehiss_gain_smooth += dehiss_c * (dehiss_target - self.dehiss_gain_smooth);
 
-            let wet = frame[i] * self.post_gain_smooth * self.gate_gain;
+            // Exact phase-coherent split: low + high == raw_wet, with high-band de-static + 16.5 kHz ultrasonic ADC filter
+            let s_clean = if strength > 0.15 {
+                let lp = self.ultrasonic_lpf.process(frame[i]);
+                frame[i] + (lp - frame[i]) * strength
+            } else {
+                frame[i]
+            };
+            self.dehiss_lp_state += split_alpha * (s_clean - self.dehiss_lp_state);
+            let low = self.dehiss_lp_state;
+            let high = (s_clean - low) * self.dehiss_gain_smooth;
+            let de_static = low + high;
+
+            let wet = de_static * self.post_gain_smooth * self.gate_gain;
             let d = dry_slice[i];
-            // Phase-coherent wet/dry blend (both signals delayed by exactly 480 samples!)
             let y = d + (wet - d) * strength;
             frame[i] = y;
 

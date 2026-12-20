@@ -1058,6 +1058,7 @@ fn process_loop(
 
     let mut mic_eq = crate::dsp::GraphicEq::new(TARGET_RATE as f32);
     let mut speaker_eq = crate::dsp::GraphicEq::new(TARGET_RATE as f32);
+    let mut post_eq_lim = crate::dsp::Limiter::new(TARGET_RATE as f32, -1.2);
     let mut monitor_frame = vec![0.0f32; n];
     let mut frame = vec![0.0f32; n];
     // 1-frame delay buffer for RAW A/B mode so toggling RAW <-> ENHANCED is
@@ -1077,6 +1078,7 @@ fn process_loop(
     } else {
         0.0
     };
+    let mut g_post_gate = 1.0f32;
 
     let mut cur_in_rate = TARGET_RATE;
     let mut in_res: Option<InputRes> = None;
@@ -1184,6 +1186,7 @@ fn process_loop(
 
             // 1. Hybrid AI Voice Isolation (phase-coherent 480-sample delay aligned)
             let ai_active = !ai_fallback && isolator.is_some();
+            let mut post_gate_env = 1.0f32;
             if ai_active {
                 aligned_raw.copy_from_slice(&raw_delay);
                 raw_delay.copy_from_slice(&frame);
@@ -1195,6 +1198,11 @@ fn process_loop(
                     Ok(metrics) => {
                         vad = metrics.vad;
                         gate_open = metrics.gate_gain > 0.55;
+                        post_gate_env = if smart_gate {
+                            1.0 - (1.0 - metrics.gate_gain) * blend
+                        } else {
+                            1.0
+                        };
                         if in_rms_db > -78.0 {
                             let coef = if metrics.noise_removed_db > noise_db {
                                 0.12
@@ -1267,9 +1275,20 @@ fn process_loop(
             g_mode = gm_t;
             g_studio = gs_t;
 
-            // 5. Independent 10-band Microphone Graphic Equalizer
+            // 5. Independent Parametric Microphone Equalizer + Post-EQ Gate & Limiter
             let eqs = equalizers.lock().unwrap().clone();
             mic_eq.process(&mut frame, &eqs.0);
+            if gm_t > 0.5 && eqs.0.enabled {
+                let d_pg = (post_gate_env - g_post_gate) / n as f32;
+                let mut pg = g_post_gate;
+                for s in frame.iter_mut() {
+                    *s = post_eq_lim.process(*s * pg);
+                    pg += d_pg;
+                }
+                g_post_gate = post_gate_env;
+            } else {
+                g_post_gate = 1.0;
+            }
             eqs
         };
 

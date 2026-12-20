@@ -13,16 +13,15 @@
 //! - Writes live system-wide 10-band Speaker/Headphone biquad filters to
 //!   `voice-studio-apo.txt` (`Stage: pre-mix`) so edits apply live across all Windows apps.
 
-use crate::apo_ipc::SharedMmap;
+use crate::apo_ipc::{SharedMmap, IPC_MAX_EQ_BANDS};
 use crate::dsp::PRESET_NAMES;
-use crate::settings::{EqConfig, Settings};
+use crate::settings::{EqConfig, Settings, MAX_EQ_BANDS};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use std::time::Duration;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
@@ -45,6 +44,7 @@ pub struct ApoStatus {
     pub hooked_speakers: Vec<String>,
     pub active_mic_has_apo: bool,
     pub active_speaker_has_apo: bool,
+    pub discord_raw_bypass_detected: bool,
 }
 
 pub struct ApoBridge {
@@ -95,18 +95,42 @@ impl ApoBridge {
         s.auto_gain
             .store(u32::from(settings.auto_gain), Ordering::Relaxed);
 
+        let count = settings.mic_eq.gains.len().clamp(1, IPC_MAX_EQ_BANDS);
         s.mic_eq_enabled
             .store(u32::from(settings.mic_eq.enabled), Ordering::Relaxed);
+        s.mic_eq_auto_headroom
+            .store(u32::from(settings.mic_eq.auto_headroom), Ordering::Relaxed);
+        s.mic_eq_band_count
+            .store(count as u32, Ordering::Relaxed);
         s.mic_eq_preamp_milli_db.store(
-            (settings.mic_eq.preamp.clamp(-12.0, 12.0) * 1000.0).round() as i32,
+            (settings.mic_eq.preamp.clamp(-30.0, 30.0) * 1000.0).round() as i32,
             Ordering::Relaxed,
         );
-        for i in 0..10 {
-            let g = settings.mic_eq.gains.get(i).copied().unwrap_or(0.0);
-            s.mic_eq_gains_milli_db[i].store(
-                (g.clamp(-12.0, 12.0) * 1000.0).round() as i32,
-                Ordering::Relaxed,
-            );
+        for i in 0..count {
+            let f = settings
+                .mic_eq
+                .freqs
+                .get(i)
+                .copied()
+                .unwrap_or(1000.0)
+                .clamp(5.0, 22000.0);
+            let g = settings
+                .mic_eq
+                .gains
+                .get(i)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(-30.0, 30.0);
+            let q = settings
+                .mic_eq
+                .qualities
+                .get(i)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.1, 20.0);
+            s.mic_eq_freqs_deci_hz[i].store((f * 10.0).round() as u32, Ordering::Relaxed);
+            s.mic_eq_gains_milli_db[i].store((g * 1000.0).round() as i32, Ordering::Relaxed);
+            s.mic_eq_qs_milli[i].store((q * 1000.0).round() as u32, Ordering::Relaxed);
         }
         s.param_seq.fetch_add(1, Ordering::Release);
     }
@@ -309,6 +333,7 @@ pub fn detect_status(
             hooked_speakers: Vec::new(),
             active_mic_has_apo: false,
             active_speaker_has_apo: false,
+            discord_raw_bypass_detected: detect_discord_raw_bypass(),
         };
     };
 
@@ -348,7 +373,46 @@ pub fn detect_status(
         hooked_speakers,
         active_mic_has_apo,
         active_speaker_has_apo,
+        discord_raw_bypass_detected: detect_discord_raw_bypass(),
     }
+}
+
+/// Checks Discord's local WebRTC audio log (read-only) to see if Discord most recently
+/// opened the microphone with `AUDCLNT_STREAMOPTIONS_RAW` ("Bypass System Audio Input Processing"),
+/// which causes Windows `audiodg.exe` to skip Equalizer APO on Discord capture.
+fn detect_discord_raw_bypass() -> bool {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return false;
+    };
+    let log_dir = PathBuf::from(&appdata).join("discord").join("logs");
+    if let Ok(entries) = fs::read_dir(&log_dir) {
+        let mut logs: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with("discord-webrtc") {
+                    return None;
+                }
+                let mtime = e.metadata().ok()?.modified().ok()?;
+                Some((mtime, e.path()))
+            })
+            .collect();
+        logs.sort_by(|a, b| b.0.cmp(&a.0));
+
+        for (_, path) in logs.into_iter().take(3) {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            // Scan the last 512 KB first, falling back to full file (max 5 MB) if needed
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines().rev() {
+                if line.contains("win_audio_device::client] record: attempting to configure client") {
+                    return line.contains("in raw mode");
+                }
+            }
+        }
+    }
+    false
 }
 
 fn locate_bundled_vst(resource_dir: Option<&Path>) -> Option<PathBuf> {
@@ -388,8 +452,19 @@ pub fn apply_apo_configuration(
         let _ = fs::copy(&main_cfg_path, &backup_path);
     }
 
-    // 2. Deploy/update voice_studio_vst.dll when Direct Mic APO is enabled
+    // 2. Deploy/update voice_studio_vst.dll when Direct Mic APO is enabled.
+    // Windows NTFS allows renaming a currently loaded DLL (`FILE_SHARE_DELETE`) even
+    // while `audiodg.exe` and Discord are mid-call, avoiding sharing-violation locks!
     if settings.apo_direct_mic {
+        // Best-effort cleanup of any retired .old DLLs from previous hot-swaps
+        if let Ok(entries) = fs::read_dir(&cfg_dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("voice_studio_vst.old") && name.ends_with(".dll") {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
         if let Some(src_dll) = locate_bundled_vst(resource_dir) {
             let dst_dll = cfg_dir.join(VST_FILENAME);
             let needs_copy = match (fs::read(&src_dll), fs::read(&dst_dll)) {
@@ -397,21 +472,14 @@ pub fn apply_apo_configuration(
                 (Ok(_), Err(_)) => true,
                 _ => false,
             };
-            if needs_copy {
-                if fs::copy(&src_dll, &dst_dll).is_err() {
-                    // `audiodg.exe` currently holds the old DLL loaded — unload cleanly first!
-                    let _ = fs::write(&apo_inc_path, "# Unloading VST for update\r\n");
-                    let mut copied = false;
-                    for _ in 0..12 {
-                        std::thread::sleep(Duration::from_millis(35));
-                        if fs::copy(&src_dll, &dst_dll).is_ok() {
-                            copied = true;
-                            break;
-                        }
-                    }
-                    if !copied {
-                        return Err("Could not update voice_studio_vst.dll in Equalizer APO config folder.".into());
-                    }
+            if needs_copy && fs::copy(&src_dll, &dst_dll).is_err() {
+                let retired = cfg_dir.join(format!(
+                    "voice_studio_vst.old.{}.dll",
+                    crate::apo_ipc::now_epoch_ms()
+                ));
+                let _ = fs::rename(&dst_dll, &retired);
+                if let Err(e) = fs::copy(&src_dll, &dst_dll) {
+                    log::warn!("could not hot-swap voice_studio_vst.dll ({e}); continuing with existing DLL");
                 }
             }
         } else {
@@ -457,27 +525,242 @@ fn render_voice_studio_apo_txt(settings: &Settings, vst_dst: &Path) -> String {
 }
 
 fn append_biquad_eq(out: &mut String, eq: &EqConfig) {
-    const FREQS: [u32; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-    let max_boost = eq
-        .gains
-        .iter()
-        .copied()
-        .fold(0.0f32, |m, g| m.max(g));
-    let net_preamp = (eq.preamp - max_boost).clamp(-24.0, 12.0);
+    let count = eq.gains.len().clamp(1, MAX_EQ_BANDS);
+    let max_boost = if eq.auto_headroom {
+        eq.gains
+            .iter()
+            .copied()
+            .fold(0.0f32, |m, g| m.max(g))
+    } else {
+        0.0
+    };
+    let net_preamp = (eq.preamp - max_boost).clamp(-36.0, 30.0);
     if net_preamp.abs() > 0.01 {
         out.push_str(&format!("Preamp: {net_preamp:.2} dB\r\n"));
     }
-    for (idx, &fc) in FREQS.iter().enumerate() {
-        let g = eq.gains.get(idx).copied().unwrap_or(0.0).clamp(-12.0, 12.0);
+    for idx in 0..count {
+        let fc = eq
+            .freqs
+            .get(idx)
+            .copied()
+            .unwrap_or(1000.0)
+            .clamp(5.0, 22000.0);
+        let g = eq
+            .gains
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(-30.0, 30.0);
+        let q = eq
+            .qualities
+            .get(idx)
+            .copied()
+            .unwrap_or(1.0)
+            .clamp(0.1, 20.0);
         if g.abs() > 0.01 {
             out.push_str(&format!(
-                "Filter {}: ON PK Fc {} Hz Gain {:.2} dB Q 1.40\r\n",
+                "Filter {}: ON PK Fc {:.1} Hz Gain {:.2} dB Q {:.2}\r\n",
                 idx + 1,
                 fc,
-                g
+                g,
+                q
             ));
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeacePreset {
+    pub name: String,
+    pub config: EqConfig,
+}
+
+/// Parses a `.peace` INI configuration file into a full parametric [`EqConfig`].
+pub fn parse_peace_ini(name: &str, text: &str) -> Option<EqConfig> {
+    let mut section = String::new();
+    let mut freqs_map = vec![None::<f32>; MAX_EQ_BANDS];
+    let mut gains_map = vec![0.0f32; MAX_EQ_BANDS];
+    let mut qs_map = vec![None::<f32>; MAX_EQ_BANDS];
+    let mut default_q1 = vec![None::<f32>; MAX_EQ_BANDS];
+    let mut preamp = 0.0f32;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_lowercase();
+            continue;
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k_raw.trim().to_lowercase();
+        let v_clean = v_raw.trim().replace(',', ".");
+        let Ok(val) = v_clean.parse::<f32>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+
+        match section.as_str() {
+            "frequencies" => {
+                if let Some(idx_str) = k.strip_prefix("frequency") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if (1..=MAX_EQ_BANDS).contains(&idx) {
+                            freqs_map[idx - 1] = Some(val.clamp(5.0, 22000.0));
+                        }
+                    }
+                }
+            }
+            "gains" => {
+                if let Some(idx_str) = k.strip_prefix("gain") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if (1..=MAX_EQ_BANDS).contains(&idx) {
+                            gains_map[idx - 1] = val.clamp(-30.0, 30.0);
+                        }
+                    }
+                }
+            }
+            "qualities" => {
+                if let Some(idx_str) = k.strip_prefix("quality") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if (1..=MAX_EQ_BANDS).contains(&idx) {
+                            qs_map[idx - 1] = Some(val.clamp(0.1, 20.0));
+                        }
+                    }
+                }
+            }
+            "qualities1" => {
+                if let Some(idx_str) = k.strip_prefix("quality") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if (1..=MAX_EQ_BANDS).contains(&idx) {
+                            default_q1[idx - 1] = Some(val.clamp(0.1, 20.0));
+                        }
+                    }
+                }
+            }
+            "general" => {
+                if k == "preamp" {
+                    preamp = val.clamp(-30.0, 30.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut freqs = Vec::new();
+    let mut gains = Vec::new();
+    let mut qualities = Vec::new();
+    for i in 0..MAX_EQ_BANDS {
+        if let Some(f) = freqs_map[i] {
+            freqs.push(f);
+            gains.push(gains_map[i]);
+            let q = qs_map[i].or(default_q1[i]).unwrap_or(1.41);
+            qualities.push(q);
+        }
+    }
+    if freqs.is_empty() {
+        return None;
+    }
+
+    let mut cfg = EqConfig {
+        enabled: true,
+        preamp,
+        auto_headroom: false,
+        preset_name: Some(name.to_string()),
+        freqs,
+        gains,
+        qualities,
+    };
+    cfg.normalize();
+    Some(cfg)
+}
+
+/// Discovers and parses all `.peace` presets installed in Equalizer APO's `config\`
+/// directory, plus includes built-in Peace 13-band presets so they are always available.
+pub fn list_peace_presets() -> Vec<PeacePreset> {
+    let mut results = Vec::new();
+    let mut seen = HashSet::<String>::new();
+
+    // Always include the user's signature 13-band Bass and High Boost* curve first
+    let custom = EqConfig::peace_bass_and_high_boost();
+    results.push(PeacePreset {
+        name: "Peace · Bass and High Boost* (Custom)".into(),
+        config: custom,
+    });
+    results.push(PeacePreset {
+        name: "Peace · Bass & High Boost (Mic-Safe Vocal)".into(),
+        config: EqConfig {
+            enabled: true,
+            preamp: 0.0,
+            auto_headroom: true,
+            preset_name: Some("Peace · Bass & High Boost (Mic-Safe Vocal)".into()),
+            freqs: crate::settings::PEACE_13_FREQS.to_vec(),
+            gains: vec![
+                -12.0, -9.0, -3.0, 5.5, 1.5, -2.1, -3.5, -2.5, 0.5, 1.8, 3.0, 3.5, 1.5,
+            ],
+            qualities: crate::settings::PEACE_CUSTOM_BASS_HIGH_QS.to_vec(),
+        },
+    });
+
+    if let Some((_inst, cfg_dir)) = find_apo_paths() {
+        if let Ok(entries) = fs::read_dir(&cfg_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|x| x.to_str())
+                        .map(|x| x.eq_ignore_ascii_case("peace"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            paths.sort();
+
+            // Put "Last Configuration.peace" right near the top if present
+            if let Some(pos) = paths.iter().position(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("Last Configuration"))
+                    .unwrap_or(false)
+            }) {
+                let last_cfg = paths.remove(pos);
+                paths.insert(0, last_cfg);
+            }
+
+            for p in paths {
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Preset")
+                    .to_string();
+                let txt = fs::read_to_string(&p).or_else(|_| {
+                    fs::read(&p).map(|b| b.into_iter().map(|c| c as char).collect())
+                });
+                if let Ok(content) = txt {
+                    let display = if stem.eq_ignore_ascii_case("Last Configuration") {
+                        "Peace · Last Configuration".to_string()
+                    } else {
+                        format!("Peace · {stem}")
+                    };
+                    if seen.insert(display.to_lowercase()) {
+                        if let Some(cfg) = parse_peace_ini(&display, &content) {
+                            results.push(PeacePreset {
+                                name: display,
+                                config: cfg,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results
 }
 
 fn ensure_main_config_linked(main_cfg_path: &Path, override_peace: bool) -> Result<(), String> {

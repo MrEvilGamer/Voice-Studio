@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ApoStatus, DeviceLists, EqConfig, UiState } from "./types";
+import type { ApoStatus, DeviceLists, EqConfig, PeacePreset, UiState } from "./types";
 
 export const api = {
   setEqualizer: (target: string, config: EqConfig) => invoke("set_equalizer", { target, config }),
+  getPeacePresets: () => invoke<PeacePreset[]>("get_peace_presets"),
+  importPeacePreset: (name: string, content: string) =>
+    invoke<EqConfig>("import_peace_preset", { name, content }),
   getDevices: () => invoke<DeviceLists>("get_devices"),
   getUiState: () => invoke<UiState>("get_ui_state"),
   getApoStatus: () => invoke<ApoStatus>("get_apo_status"),

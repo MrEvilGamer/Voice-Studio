@@ -2,17 +2,16 @@
 //! (Session 1 user process) and `voice_studio_vst.dll` running inside Windows
 //! `audiodg.exe` / Equalizer APO (Session 0 `NT AUTHORITY\LOCAL SERVICE`).
 //!
-//! Backed by `C:\Users\Public\VoiceStudio\live_ipc.bin` where both `INTERACTIVE`
-//! and `SERVICE` SIDs hold native Modify/Read/Write ACLs on Windows 10/11, so
-//! slider moves propagate into `audiodg.exe` in nanoseconds without reloading
-//! Equalizer APO's `config.txt` or resetting neural/compressor state.
+//! Supports up to 31 full parametric Peace-style EQ bands (`Fc`, `Gain ±30 dB`, `Q`)
+//! plus all live AI & 10K Studio vocal controls with nanosecond updates.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const IPC_MAGIC: u32 = 0x5653_4150; // "VSAP"
-pub const IPC_VERSION: u32 = 1;
+pub const IPC_VERSION: u32 = 2;
+pub const IPC_MAX_EQ_BANDS: usize = 31;
 
 #[repr(C)]
 pub struct ApoSharedState {
@@ -21,17 +20,21 @@ pub struct ApoSharedState {
 
     // --- Live parameters written by Voice Studio UI ---
     pub param_seq: AtomicU32,
-    pub mode_enhanced: AtomicU32,           // 0 = RAW, 1 = ENHANCED
-    pub blend_permille: AtomicU32,          // 0..1000
-    pub smart_gate: AtomicU32,              // 0 or 1
-    pub studio_on: AtomicU32,               // 0 or 1
-    pub preset_id: AtomicU32,               // index into dsp::PRESET_NAMES
-    pub warmth_permille: AtomicU32,         // 0..1000
-    pub air_permille: AtomicU32,            // 0..1000
-    pub auto_gain: AtomicU32,               // 0 or 1
-    pub mic_eq_enabled: AtomicU32,          // 0 or 1
-    pub mic_eq_preamp_milli_db: AtomicI32,  // dB * 1000
-    pub mic_eq_gains_milli_db: [AtomicI32; 10], // 10 bands * 1000
+    pub mode_enhanced: AtomicU32,                         // 0 = RAW, 1 = ENHANCED
+    pub blend_permille: AtomicU32,                        // 0..1000
+    pub smart_gate: AtomicU32,                            // 0 or 1
+    pub studio_on: AtomicU32,                             // 0 or 1
+    pub preset_id: AtomicU32,                             // index into dsp::PRESET_NAMES
+    pub warmth_permille: AtomicU32,                       // 0..1000
+    pub air_permille: AtomicU32,                          // 0..1000
+    pub auto_gain: AtomicU32,                             // 0 or 1
+    pub mic_eq_enabled: AtomicU32,                        // 0 or 1
+    pub mic_eq_auto_headroom: AtomicU32,                  // 0 or 1
+    pub mic_eq_band_count: AtomicU32,                     // 1..=31
+    pub mic_eq_preamp_milli_db: AtomicI32,                // dB * 1000 (-30000..+30000)
+    pub mic_eq_freqs_deci_hz: [AtomicU32; IPC_MAX_EQ_BANDS],  // Hz * 10 (e.g. 21.0 Hz -> 210)
+    pub mic_eq_gains_milli_db: [AtomicI32; IPC_MAX_EQ_BANDS], // dB * 1000
+    pub mic_eq_qs_milli: [AtomicU32; IPC_MAX_EQ_BANDS],       // Q * 1000 (e.g. 0.5 -> 500)
 
     // --- Live real-time telemetry written by VST inside audiodg.exe ---
     pub heartbeat_seq: AtomicU32,
@@ -57,17 +60,26 @@ impl ApoSharedState {
             return;
         }
         self.mode_enhanced.store(1, Ordering::Relaxed);
-        self.blend_permille.store(850, Ordering::Relaxed);
+        self.blend_permille.store(1000, Ordering::Relaxed);
         self.smart_gate.store(1, Ordering::Relaxed);
         self.studio_on.store(1, Ordering::Relaxed);
-        self.preset_id.store(0, Ordering::Relaxed); // "flagship" (10K Studio)
+        self.preset_id.store(0, Ordering::Relaxed);
         self.warmth_permille.store(550, Ordering::Relaxed);
         self.air_permille.store(550, Ordering::Relaxed);
         self.auto_gain.store(1, Ordering::Relaxed);
         self.mic_eq_enabled.store(0, Ordering::Relaxed);
+        self.mic_eq_auto_headroom.store(0, Ordering::Relaxed);
+        self.mic_eq_band_count.store(13, Ordering::Relaxed);
         self.mic_eq_preamp_milli_db.store(0, Ordering::Relaxed);
-        for b in &self.mic_eq_gains_milli_db {
-            b.store(0, Ordering::Relaxed);
+
+        const DEF_F: [u32; 13] = [
+            100, 210, 420, 830, 1660, 3330, 5770, 10000, 20000, 40000, 80000, 160000, 200000,
+        ];
+        for i in 0..IPC_MAX_EQ_BANDS {
+            let f = DEF_F.get(i).copied().unwrap_or(10000);
+            self.mic_eq_freqs_deci_hz[i].store(f, Ordering::Relaxed);
+            self.mic_eq_gains_milli_db[i].store(0, Ordering::Relaxed);
+            self.mic_eq_qs_milli[i].store(1000, Ordering::Relaxed);
         }
         self.in_rms_bits
             .store((-100.0f32).to_bits(), Ordering::Relaxed);
@@ -81,7 +93,6 @@ impl ApoSharedState {
         self.magic.store(IPC_MAGIC, Ordering::Release);
     }
 
-    /// True if `audiodg.exe` / Equalizer APO processed an audio block within the last `max_age_ms`.
     pub fn is_vst_streaming(&self, max_age_ms: u64) -> bool {
         if self.magic.load(Ordering::Acquire) != IPC_MAGIC {
             return false;
@@ -106,7 +117,7 @@ pub fn ipc_file_path() -> PathBuf {
     let public_dir = std::env::var("PUBLIC").unwrap_or_else(|_| "C:\\Users\\Public".to_string());
     PathBuf::from(public_dir)
         .join("VoiceStudio")
-        .join("live_ipc.bin")
+        .join("live_ipc_v2.bin")
 }
 
 #[cfg(windows)]
@@ -184,7 +195,7 @@ mod win_mmap {
                 .chain(std::iter::once(0))
                 .collect();
 
-            let needed = std::mem::size_of::<ApoSharedState>().max(512) as i64;
+            let needed = std::mem::size_of::<ApoSharedState>().max(1024) as i64;
             unsafe {
                 let file = CreateFileW(
                     wide.as_ptr(),

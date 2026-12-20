@@ -50,6 +50,7 @@ export interface ApoStatus {
   hookedSpeakers: string[];
   activeMicHasApo: boolean;
   activeSpeakerHasApo: boolean;
+  discordRawBypassDetected?: boolean;
 }
 
 export interface Settings {
@@ -87,6 +88,15 @@ export interface UiState {
 
 export interface EqConfig {
   enabled: boolean;
-  gains: number[];
   preamp: number;
+  autoHeadroom: boolean;
+  presetName?: string | null;
+  freqs: number[];
+  gains: number[];
+  qualities: number[];
+}
+
+export interface PeacePreset {
+  name: string;
+  config: EqConfig;
 }

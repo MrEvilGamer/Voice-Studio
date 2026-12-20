@@ -5,7 +5,7 @@ import { EyeTracker } from "./EyeTracker";
 import { Equalizer } from "./Equalizer";
 import { listen } from "@tauri-apps/api/event";
 import { api, defaultName } from "./api";
-import type { ApoStatus, DeviceLists, DeviceSelection, EngineState, Settings, Snapshot } from "./types";
+import type { ApoStatus, DeviceLists, DeviceSelection, EngineState, PeacePreset, Settings, Snapshot } from "./types";
 import { DeviceSelect, Meter, Modal, Segmented, Slider, Toggle } from "./components";
 
 const STATE_LABEL: Record<EngineState, string> = {
@@ -46,6 +46,7 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [selection, setSelection] = useState<DeviceSelection | null>(null);
   const [apo, setApo] = useState<ApoStatus | null>(null);
+  const [peacePresets, setPeacePresets] = useState<PeacePreset[]>([]);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [page, setPage] = useState("studio");
   const [error, setError] = useState<string | null>(null);
@@ -106,7 +107,10 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     (async () => {
-      const ui = await api.getUiState();
+      const [ui, presets] = await Promise.all([
+        api.getUiState(),
+        api.getPeacePresets().catch(() => [] as PeacePreset[]),
+      ]);
       if (disposed) return;
       snapRef.current = ui.snapshot;
       setSnap(ui.snapshot);
@@ -114,6 +118,7 @@ export default function App() {
       setSelection(ui.selection);
       setDevices(ui.devices);
       setApo(ui.apo);
+      setPeacePresets(presets);
     })().catch((e) => setError(String(e)));
 
     const un1 = listen<Snapshot>("engine-snapshot", (e) => {
@@ -735,15 +740,31 @@ export default function App() {
                     >
                       Configure APO Devices
                     </button>
-                    <button
-                      className="chip"
-                      onClick={() => setPage("equalizer")}
-                    >
-                      Open Live 10-Band Equalizers →
-                    </button>
+                      <button
+                        className="chip"
+                        onClick={() => setPage("equalizer")}
+                      >
+                        Open Live Peace Equalizers (13–31 Band) →
+                      </button>
+                    </div>
+
+                    {settings.apoDirectMic && apo.discordRawBypassDetected && (
+                      <div className="discord-raw-alert">
+                        <strong>Discord &ldquo;Bypass System Audio Input Processing&rdquo; Detected</strong>
+                        <p>
+                          Discord is opening your microphone in Windows <code>RAW</code> mode, which skips
+                          Equalizer APO and boosts raw USB mic static (<code>+15 dB</code> via Discord AGC)
+                          when Krisp is turned off.
+                        </p>
+                        <p>
+                          <b>10-Second Fix:</b> In <b>Discord → User Settings → Voice &amp; Video</b>, turn{" "}
+                          <b>OFF</b> <b>Bypass System Audio Input Processing</b> (and turn <b>OFF</b>{" "}
+                          <b>Automatic Gain Control</b>), or select <b>Voice Studio Virtual Microphone</b>.
+                        </p>
+                      </div>
+                    )}
                   </div>
-                </div>
-              )}
+                )}
 
               <div className="row">
                 <span className="row-label">
@@ -784,8 +805,11 @@ export default function App() {
                     cable lag!
                   </p>
                   <p>
-                    <b>Discord Pro Tip:</b> Turn off Discord&apos;s built-in Krisp / Echo Cancellation / Auto Gain
-                    Control so your 48 kHz 10K Studio vocal chain reaches listeners untouched.
+                    <b>Discord Static Fix (Important):</b> In <b>Discord → Voice &amp; Video</b>, turn{" "}
+                    <b>OFF</b> <b>Bypass System Audio Input Processing</b> (otherwise Discord requests Windows{" "}
+                    <code>RAW</code> capture and bypasses Equalizer APO!), and turn <b>OFF</b> Discord&apos;s
+                    Krisp &amp; Automatic Gain Control so your 48 kHz 10K Studio vocal chain reaches listeners
+                    untouched.
                   </p>
                   <p className="dim">All processing is 100% local.</p>
                 </div>
@@ -800,11 +824,17 @@ export default function App() {
                 <Equalizer
                   key={target}
                   target={target}
+                  peacePresets={peacePresets}
                   apoLive={target === "mic" ? apoMicLive : apoSpkLive}
                   config={target === "mic" ? settings.micEq : settings.speakerEq}
                   onChange={async (config) => {
                     update(target === "mic" ? { micEq: config } : { speakerEq: config });
                     await api.setEqualizer(target, config);
+                  }}
+                  onApplyBoth={async (config) => {
+                    update({ micEq: config, speakerEq: config });
+                    await api.setEqualizer("mic", config);
+                    await api.setEqualizer("speaker", config);
                   }}
                 />
               ))}

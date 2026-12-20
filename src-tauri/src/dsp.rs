@@ -739,10 +739,15 @@ impl StudioChain {
     }
 }
 
+pub const MAX_GRAPHIC_EQ_BANDS: usize = 31;
+
 pub struct GraphicEq {
-    filters: [Biquad; 10],
-    gains: [f32; 10],
-    applied_gains: [f32; 10],
+    filters: [Biquad; MAX_GRAPHIC_EQ_BANDS],
+    gains: [f32; MAX_GRAPHIC_EQ_BANDS],
+    applied_gains: [f32; MAX_GRAPHIC_EQ_BANDS],
+    applied_freqs: [f32; MAX_GRAPHIC_EQ_BANDS],
+    applied_qs: [f32; MAX_GRAPHIC_EQ_BANDS],
+    active_bands: usize,
     gain: f32,
     fs: f32,
 }
@@ -750,23 +755,54 @@ pub struct GraphicEq {
 impl GraphicEq {
     pub fn new(fs: f32) -> Self {
         Self {
-            filters: [Biquad::identity(); 10],
-            gains: [0.0; 10],
-            applied_gains: [0.0; 10],
+            filters: [Biquad::identity(); MAX_GRAPHIC_EQ_BANDS],
+            gains: [0.0; MAX_GRAPHIC_EQ_BANDS],
+            applied_gains: [0.0; MAX_GRAPHIC_EQ_BANDS],
+            applied_freqs: [1000.0; MAX_GRAPHIC_EQ_BANDS],
+            applied_qs: [1.4; MAX_GRAPHIC_EQ_BANDS],
+            active_bands: 10,
             gain: 1.0,
             fs,
         }
     }
 
     pub fn process(&mut self, data: &mut [f32], config: &crate::settings::EqConfig) {
-        const FREQ: [f32; 10] = [
+        const FALLBACK_FREQ: [f32; 10] = [
             31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
         ];
+        let band_count = config.gains.len().clamp(1, MAX_GRAPHIC_EQ_BANDS);
+        if band_count != self.active_bands {
+            for i in band_count..MAX_GRAPHIC_EQ_BANDS {
+                self.filters[i] = Biquad::identity();
+                self.gains[i] = 0.0;
+                self.applied_gains[i] = 0.0;
+            }
+            self.active_bands = band_count;
+        }
+
         let mut boost = 0.0f32;
         let mut all_flat = !config.enabled && (self.gain - 1.0).abs() < 1e-6;
 
-        for i in 0..10 {
-            let target = if config.enabled { config.gains[i] } else { 0.0 };
+        for i in 0..band_count {
+            let freq = config
+                .freqs
+                .get(i)
+                .copied()
+                .or_else(|| FALLBACK_FREQ.get(i).copied())
+                .unwrap_or(1000.0)
+                .clamp(5.0, self.fs * 0.49);
+            let q = config
+                .qualities
+                .get(i)
+                .copied()
+                .unwrap_or(if band_count == 10 { 1.4 } else { 1.0 })
+                .clamp(0.1, 20.0);
+            let target = if config.enabled {
+                config.gains[i].clamp(-30.0, 30.0)
+            } else {
+                0.0
+            };
+
             self.gains[i] += (target - self.gains[i]) * 0.12;
             if self.gains[i].abs() < 1e-5 && target == 0.0 {
                 self.gains[i] = 0.0;
@@ -775,22 +811,27 @@ impl GraphicEq {
                 all_flat = false;
             }
             boost = boost.max(self.gains[i]);
-            // Only recompute expensive f64 trig/powf coefficients when a band actually moved
-            if (self.gains[i] - self.applied_gains[i]).abs() > 1e-5 {
-                self.filters[i].peaking(self.fs, FREQ[i], 1.4, self.gains[i]);
+
+            if (self.gains[i] - self.applied_gains[i]).abs() > 1e-5
+                || (freq - self.applied_freqs[i]).abs() > 1e-3
+                || (q - self.applied_qs[i]).abs() > 1e-4
+            {
+                self.filters[i].peaking(self.fs, freq, q, self.gains[i]);
                 self.applied_gains[i] = self.gains[i];
+                self.applied_freqs[i] = freq;
+                self.applied_qs[i] = q;
             }
         }
 
-        // Fast zero-overhead bypass path once smoothing has converged to unity
         if all_flat {
             self.gain = 1.0;
             return;
         }
 
+        let headroom = if config.auto_headroom { boost } else { 0.0 };
         let target = 10f32.powf(
             (if config.enabled {
-                config.preamp - boost
+                (config.preamp - headroom).clamp(-36.0, 30.0)
             } else {
                 0.0
             }) / 20.0,
@@ -799,11 +840,17 @@ impl GraphicEq {
         for x in data {
             self.gain += step;
             let mut y = *x * self.gain;
-            for f in &mut self.filters {
+            for f in &mut self.filters[..band_count] {
                 y = f.process(y);
             }
             *x = if y.is_finite() {
-                y.clamp(-0.999, 0.999)
+                // Smooth soft-saturation guard above 0.92 prevents harsh wrap/clipping even with +26 dB Peace bass boosts
+                if y.abs() > 0.92 {
+                    let excess = (y.abs() - 0.92) / 0.079;
+                    y.signum() * (0.92 + 0.079 * (excess / (1.0 + excess)))
+                } else {
+                    y
+                }
             } else {
                 0.0
             };

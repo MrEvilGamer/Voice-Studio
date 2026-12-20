@@ -211,3 +211,32 @@ fn apo_shared_memory_ipc_roundtrips_live_params() {
         640
     );
 }
+
+#[test]
+fn parses_13_band_peace_preset_accurately() {
+    let sample = "\
+[Frequencies]
+Frequency1=10
+Frequency2=21
+Frequency12=16000
+Frequency13=20000
+[Gains]
+Gain1=21.3
+Gain2=26.3
+Gain12=5.7
+Gain13=4.7
+[Qualities]
+Quality1=1
+Quality2=1
+Quality12=0.5
+Quality13=1
+[General]
+Preamp=0
+";
+    let cfg = voice_studio::apo::parse_peace_ini("Test Peace", sample).expect("parse .peace");
+    assert!(cfg.enabled);
+    assert!(!cfg.auto_headroom);
+    assert_eq!(cfg.freqs, vec![10.0, 21.0, 16000.0, 20000.0]);
+    assert_eq!(cfg.gains, vec![21.3, 26.3, 5.7, 4.7]);
+    assert_eq!(cfg.qualities, vec![1.0, 1.0, 0.5, 1.0]);
+}
